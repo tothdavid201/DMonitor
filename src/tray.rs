@@ -268,7 +268,11 @@ impl Tray {
                     let _ = s.icon.set_icon(Some(icon));
                 }
             }
-            let _ = s.icon.set_tooltip(Some(&tooltip));
+            // Only when it changed: this runs every frame.
+            let same_tip = s.entries.len() == entries.len() && s.entries.iter().zip(&entries).all(|(a, b)| a.tooltip == b.tooltip);
+            if !same_tip {
+                let _ = s.icon.set_tooltip(Some(&tooltip));
+            }
             let same_menu = s.entries.len() == entries.len() && s.entries.iter().zip(&entries).all(|(a, b)| a.id == b.id && a.name == b.name);
             if !same_menu || s.style.0 != lang {
                 s.icon.set_menu(Some(Box::new(menu(&entries))));

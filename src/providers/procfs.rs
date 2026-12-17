@@ -19,6 +19,25 @@ impl CpuTimes {
     }
 }
 
+/// Longest gap between two RAPL readings that still counts (refresh is at most 10 s); over it
+/// the counter may have wrapped more than once.
+const RAPL_MAX_GAP_S: f64 = 60.0;
+/// No CPU power domain draws more; a higher value is a counter that was reset or jumped.
+const RAPL_MAX_W: f64 = 1000.0;
+
+/// Watts between two RAPL `energy_uj` readings `dt` seconds apart (the counter wraps at
+/// `max_range_uj`). None when the step is no real reading: too short to measure, too long, or
+/// implausible, as after a suspend, where the monotonic clock stood still while the counter kept
+/// counting or was reset (which reads as a wrap).
+pub fn rapl_watts(prev_uj: u64, now_uj: u64, max_range_uj: u64, dt: f64) -> Option<f64> {
+    if !(0.05..=RAPL_MAX_GAP_S).contains(&dt) {
+        return None;
+    }
+    let de = if now_uj >= prev_uj { now_uj - prev_uj } else { now_uj.saturating_add(max_range_uj.saturating_sub(prev_uj)) };
+    let w = de as f64 / 1e6 / dt;
+    (w.is_finite() && (0.0..=RAPL_MAX_W).contains(&w)).then_some(w)
+}
+
 /// `/proc/stat`: the total line and each `cpuN` line (N = logical CPU number).
 pub fn parse_stat(text: &str) -> (Option<CpuTimes>, Vec<(usize, CpuTimes)>) {
     let mut total = None;
@@ -171,10 +190,33 @@ fn unescape_mount(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// A mount point as shown in sensor names, which end up in screenshots, logs and reports:
+/// without the login name that desktop mounts carry. `/run/media/<user>/USB` and
+/// `/media/<user>/USB` → `USB`, `/home/<user>/data` → `~/data`; others stay as they are.
+pub fn mount_label(mnt: &str) -> String {
+    for base in ["/run/media/", "/media/"] {
+        if let Some((user, rest)) = mnt.strip_prefix(base).and_then(|r| r.split_once('/')) {
+            if !user.is_empty() && !rest.is_empty() {
+                return rest.to_string();
+            }
+        }
+    }
+    if let Some(r) = mnt.strip_prefix("/home/").filter(|r| !r.is_empty()) {
+        return match r.split_once('/') {
+            Some((_, rest)) => format!("~/{}", rest),
+            None => "~".to_string(),
+        };
+    }
+    mnt.to_string()
+}
+
 /// Device name from a `pci.ids` database (`/usr/share/hwdata/pci.ids` and friends).
 pub fn pci_ids_lookup(db: &str, vendor: u16, device: u16) -> Option<String> {
     let v = format!("{:04x}", vendor);
     let d = format!("{:04x}", device);
+    // The id in the first 4 bytes; a line whose 4th byte falls inside a non-ASCII character has
+    // none (and must not be sliced there).
+    let id_is = |l: &str, id: &str| l.len() > 4 && l.get(..4).is_some_and(|p| p.eq_ignore_ascii_case(id));
     let mut in_vendor = false;
     for line in db.lines() {
         if line.starts_with('#') || line.is_empty() {
@@ -184,12 +226,12 @@ pub fn pci_ids_lookup(db: &str, vendor: u16, device: u16) -> Option<String> {
             if in_vendor {
                 return None; // next vendor: not found
             }
-            in_vendor = line.len() > 4 && line[..4].eq_ignore_ascii_case(&v);
+            in_vendor = id_is(line, &v);
             continue;
         }
         if in_vendor && !line.starts_with("\t\t") {
             let l = &line[1..];
-            if l.len() > 4 && l[..4].eq_ignore_ascii_case(&d) {
+            if id_is(l, &d) {
                 return Some(l[4..].trim().to_string());
             }
         }
@@ -336,6 +378,50 @@ mod tests {
         assert_eq!(gpu_display_name(0x10de, &pci_ids_lookup(db, 0x10de, 0x2520).unwrap()), "NVIDIA GeForce RTX 3060 Mobile / Max-Q");
         assert_eq!(gpu_display_name(0x8086, &pci_ids_lookup(db, 0x8086, 0x9a60).unwrap()), "Intel UHD Graphics");
         assert_eq!(pci_ids_lookup(db, 0x1002, 0x2520), None);
+    }
+
+    /// Lines whose 4th byte falls inside a non-ASCII character are skipped, not sliced (panic).
+    #[test]
+    fn pci_ids_non_ascii() {
+        let db = "abc\u{e9}  Odd vendor\n\txyz\u{e9}  odd device\n1002  AMD\n\t123\u{e9}  odd\n\t73df  Navi 22 [Radeon RX 6700 XT]\nab\u{20ac}  next\n";
+        assert_eq!(pci_ids_lookup(db, 0x1002, 0x73df).as_deref(), Some("Navi 22 [Radeon RX 6700 XT]"));
+        assert_eq!(pci_ids_lookup(db, 0x1002, 0x1234), None);
+        assert_eq!(pci_ids_lookup(db, 0xabcd, 0x0001), None);
+        assert_eq!(pci_ids_lookup("a\u{e9}\u{e9}  x\n\ta\u{e9}\u{e9}  y\n", 0x1002, 0x73df), None);
+    }
+
+    #[test]
+    fn rapl_power() {
+        // 15 J in 1 s
+        assert_eq!(rapl_watts(1_000_000, 16_000_000, 262_143_328_850, 1.0), Some(15.0));
+        // A real wrap: 10 J up to the top, 5 J after it, over 1 s
+        assert_eq!(rapl_watts(262_133_328_850, 5_000_000, 262_143_328_850, 1.0), Some(15.0));
+        // After a suspend the counter restarted low: read as a wrap, kilowatts: dropped
+        assert_eq!(rapl_watts(100_000_000_000, 3_000_000, 262_143_328_850, 1.0), None);
+        // Energy kept counting through a suspend the monotonic clock did not see
+        assert_eq!(rapl_watts(0, 5_000_000_000, 262_143_328_850, 1.0), None);
+        // Too short to measure, or so long the counter may have wrapped more than once
+        assert_eq!(rapl_watts(0, 10_000, 262_143_328_850, 0.01), None);
+        assert_eq!(rapl_watts(0, 1_000_000, 262_143_328_850, 3600.0), None);
+        assert_eq!(rapl_watts(0, 1_000_000, 262_143_328_850, f64::NAN), None);
+        // At the 10 s refresh it still reads
+        assert_eq!(rapl_watts(0, 100_000_000, 262_143_328_850, 10.0), Some(10.0));
+    }
+
+    #[test]
+    fn mount_labels_hide_the_login_name() {
+        assert_eq!(mount_label("/run/media/alice/USB STICK"), "USB STICK");
+        assert_eq!(mount_label("/media/alice/USB"), "USB");
+        assert_eq!(mount_label("/media/alice/USB/inner"), "USB/inner");
+        assert_eq!(mount_label("/home/alice"), "~");
+        assert_eq!(mount_label("/home/alice/data"), "~/data");
+        // No login name in these
+        assert_eq!(mount_label("/"), "/");
+        assert_eq!(mount_label("/home"), "/home");
+        assert_eq!(mount_label("/media/USB"), "/media/USB");
+        assert_eq!(mount_label("/mnt/data"), "/mnt/data");
+        assert_eq!(mount_label("/boot"), "/boot");
+        assert_eq!(mount_label("/var/lib/home/x"), "/var/lib/home/x");
     }
 
     #[test]

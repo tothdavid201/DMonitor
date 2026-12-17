@@ -225,11 +225,12 @@ impl Provider for StorageProvider {
                 hw.add(SensorKind::Data, "written", "Data Written", Unit::TeraByte, Some(tb(s.write_units)));
             }
 
-            // Used space per file system on this disk
+            // Used space per file system on this disk (named without the login name in the path)
             for (i, mnt) in self.mounts.get(&d.block).into_iter().flatten().enumerate() {
                 if let Some((free, total)) = space(mnt) {
-                    hw.add(SensorKind::Utilization, &format!("used_{}", i), format!("Used Space ({})", mnt), Unit::Percent, Some((total - free) as f64 / total as f64 * 100.0));
-                    hw.add(SensorKind::Data, &format!("free_{}", i), format!("Available Capacity ({})", mnt), Unit::GigaByte, Some(free as f64 / 1e9));
+                    let label = procfs::mount_label(mnt);
+                    hw.add(SensorKind::Utilization, &format!("used_{}", i), format!("Used Space ({})", label), Unit::Percent, Some((total - free) as f64 / total as f64 * 100.0));
+                    hw.add(SensorKind::Data, &format!("free_{}", i), format!("Available Capacity ({})", label), Unit::GigaByte, Some(free as f64 / 1e9));
                 }
             }
 

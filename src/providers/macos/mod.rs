@@ -12,8 +12,7 @@ mod smc;
 
 use super::Provider;
 use crate::model::*;
-use std::collections::HashMap;
-use std::time::Instant;
+use std::collections::{HashMap, HashSet};
 use sysinfo::{Components, Disks, Gpus, Networks, System};
 
 pub fn create_all() -> Vec<Box<dyn Provider>> {
@@ -133,11 +132,13 @@ fn add_temps(hw: &mut Hardware, key: &str, title: &str, list: &[(String, f64)]) 
 /// looked almost empty (a 16 GB MacBook Pro at 68 % in Activity Monitor showed 28 %).
 #[allow(deprecated)] // libc points to the mach2 crate for these; the calls are unchanged.
 fn used_bytes() -> Option<u64> {
+    // Every mach_host_self() adds a reference to the host port that is never given back, so
+    // the port is fetched once for the whole run.
+    static HOST: std::sync::OnceLock<libc::mach_port_t> = std::sync::OnceLock::new();
+    let host = *HOST.get_or_init(|| unsafe { libc::mach_host_self() });
     let mut info: libc::vm_statistics64 = unsafe { std::mem::zeroed() };
     let mut count = libc::HOST_VM_INFO64_COUNT;
-    let r = unsafe {
-        libc::host_statistics64(libc::mach_host_self(), libc::HOST_VM_INFO64, &mut info as *mut libc::vm_statistics64 as libc::host_info64_t, &mut count)
-    };
+    let r = unsafe { libc::host_statistics64(host, libc::HOST_VM_INFO64, &mut info as *mut libc::vm_statistics64 as libc::host_info64_t, &mut count) };
     let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
     if r != libc::KERN_SUCCESS || page <= 0 {
         return None;
@@ -150,6 +151,23 @@ fn used_pages(v: &libc::vm_statistics64) -> u64 {
     app + u64::from(v.wire_count) + u64::from(v.compressor_page_count)
 }
 
+/// Seconds on a clock that keeps running while the Mac sleeps. std's Instant stops then, so
+/// the bytes moved during a sleep (Power Nap, Time Machine) were divided by one awake second.
+fn clock_secs() -> f64 {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    ts.tv_sec as f64 + ts.tv_nsec as f64 / 1e9
+}
+
+/// Longest gap between two samples that still gives a rate (refresh is at most 10 s).
+const MAX_RATE_GAP_S: f64 = 60.0;
+
+/// The time a rate is taken over, or None when the gap was a sleep or a stall: an average over
+/// it is no live speed (and would stick in Max), so that tick shows no rate.
+fn rate_window(dt: f64) -> Option<f64> {
+    (dt.is_finite() && dt <= MAX_RATE_GAP_S).then_some(dt.max(0.001))
+}
+
 pub struct MacProvider {
     sys: Option<System>,
     disks: Option<Disks>,
@@ -160,7 +178,11 @@ pub struct MacProvider {
     totals: HashMap<String, (f64, f64)>,
     /// "Wi-Fi" for "en0" and so on (read once).
     ports: HashMap<String, String>,
-    last: Instant,
+    /// Mount points of the volumes read last tick: a volume sysinfo just found reports all its
+    /// I/O since it was attached as one step, so it gets no rate before its second reading.
+    io_seen: HashSet<String>,
+    /// `clock_secs()` of the last sample.
+    last: f64,
     ticks: u64,
 }
 
@@ -181,7 +203,8 @@ impl MacProvider {
             cpu_name,
             totals: HashMap::new(),
             ports: port_names(),
-            last: Instant::now(),
+            io_seen: HashSet::new(),
+            last: clock_secs(),
             ticks: 0,
         }
     }
@@ -190,8 +213,9 @@ impl MacProvider {
 impl Provider for MacProvider {
     fn update(&mut self, out: &mut Vec<Hardware>) {
         self.ticks += 1;
-        let dt = self.last.elapsed().as_secs_f64().max(0.001);
-        self.last = Instant::now();
+        let now = clock_secs();
+        let rate_dt = rate_window(now - self.last);
+        self.last = now;
 
         // ---- temperatures, sorted by device ----
         let mut temps: HashMap<u8, Vec<(String, f64)>> = HashMap::new();
@@ -287,6 +311,7 @@ impl Provider for MacProvider {
         if let Some(d) = self.disks.as_mut() {
             d.refresh(self.ticks.is_multiple_of(30));
             let list: Vec<&sysinfo::Disk> = d.iter().collect();
+            let io_seen = std::mem::replace(&mut self.io_seen, list.iter().map(|x| x.mount_point().to_string_lossy().to_string()).collect());
             let mut order: Vec<usize> = (0..list.len()).collect();
             order.sort_by_key(|&i| list[i].mount_point() != std::path::Path::new("/"));
             let mut seen: Vec<(u64, u64)> = Vec::new();
@@ -312,8 +337,9 @@ impl Provider for MacProvider {
                 }
                 if self.ticks > 1 {
                     let u = disk.usage();
-                    hw.add(SensorKind::Throughput, "rrate", "Read Rate", Unit::MBps, Some(u.read_bytes as f64 / dt / 1e6));
-                    hw.add(SensorKind::Throughput, "wrate", "Write Rate", Unit::MBps, Some(u.written_bytes as f64 / dt / 1e6));
+                    let rate = |bytes: u64| rate_dt.filter(|_| io_seen.contains(&mount)).map(|dt| bytes as f64 / dt / 1e6);
+                    hw.add(SensorKind::Throughput, "rrate", "Read Rate", Unit::MBps, rate(u.read_bytes));
+                    hw.add(SensorKind::Throughput, "wrate", "Write Rate", Unit::MBps, rate(u.written_bytes));
                 }
                 out.push(hw);
             }
@@ -328,10 +354,13 @@ impl Provider for MacProvider {
                 if name.starts_with("lo") {
                     continue;
                 }
-                let (down, up) = if self.ticks > 1 { (rx as f64 / dt, tx as f64 / dt) } else { (0.0, 0.0) };
+                // Bytes per second; none for a tick after a sleep (the bytes still count in the totals).
+                let (down, up) = if self.ticks > 1 { (rate_dt.map(|dt| rx as f64 / dt), rate_dt.map(|dt| tx as f64 / dt)) } else { (Some(0.0), Some(0.0)) };
                 let t = self.totals.entry(name.clone()).or_insert((0.0, 0.0));
-                t.0 += down * dt;
-                t.1 += up * dt;
+                if self.ticks > 1 {
+                    t.0 += rx as f64;
+                    t.1 += tx as f64;
+                }
                 // en* are the Wi-Fi / Ethernet ports; Thunderbolt ports, tunnels, bridges and AWDL
                 // only once they carried traffic.
                 let port = self.ports.get(&name);
@@ -344,8 +373,8 @@ impl Provider for MacProvider {
                     None => name.clone(),
                 };
                 let mut hw = Hardware::new(format!("net/{}", name), title, HardwareKind::Network);
-                hw.add(SensorKind::Throughput, "down", "Download Speed", Unit::Mbps, Some(down * 8.0 / 1e6));
-                hw.add(SensorKind::Throughput, "up", "Upload Speed", Unit::Mbps, Some(up * 8.0 / 1e6));
+                hw.add(SensorKind::Throughput, "down", "Download Speed", Unit::Mbps, down.map(|v| v * 8.0 / 1e6));
+                hw.add(SensorKind::Throughput, "up", "Upload Speed", Unit::Mbps, up.map(|v| v * 8.0 / 1e6));
                 hw.add(SensorKind::Data, "down_total", "Downloaded (session)", Unit::MegaByte, Some(t.0 / 1e6));
                 hw.add(SensorKind::Data, "up_total", "Uploaded (session)", Unit::MegaByte, Some(t.1 / 1e6));
                 out.push(hw);
@@ -401,6 +430,19 @@ mod tests {
         if let Some(total) = total {
             assert!(used > 0 && used <= total, "{used} of {total}");
         }
+    }
+
+    #[test]
+    fn rates_skip_sleeps_and_stalls() {
+        assert_eq!(super::rate_window(1.0), Some(1.0));
+        assert_eq!(super::rate_window(10.0), Some(10.0));
+        assert_eq!(super::rate_window(0.0), Some(0.001));
+        // A sleep of an hour, or a stalled clock reading
+        assert_eq!(super::rate_window(3600.0), None);
+        assert_eq!(super::rate_window(f64::NAN), None);
+        // The clock reads and never runs back
+        let a = super::clock_secs();
+        assert!(super::clock_secs() >= a && a > 0.0);
     }
 
     #[test]

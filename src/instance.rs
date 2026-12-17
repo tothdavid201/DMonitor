@@ -132,50 +132,77 @@ mod imp {
     use std::io::{Read, Write};
     use std::os::unix::io::AsRawFd;
     use std::os::unix::net::{UnixListener, UnixStream};
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
+    /// Without a lock this copy runs unguarded: when the lock could not be taken for any reason
+    /// other than another DMonitor holding it, starting matters more than staying single.
     pub struct Inner {
-        _lock: File,
+        _lock: Option<File>,
         listener: Option<UnixListener>,
     }
 
-    /// A folder only this user can use: the per-user temp folder on macOS, the runtime folder or
-    /// a private folder in /tmp on Linux.
-    fn dir() -> PathBuf {
-        #[cfg(target_os = "macos")]
-        let d = std::env::temp_dir();
-        #[cfg(not(target_os = "macos"))]
-        let d = std::env::var_os("XDG_RUNTIME_DIR")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| std::env::temp_dir().join(format!("dmonitor-{}", unsafe { libc::getuid() })));
-        if !d.exists() {
-            let _ = std::fs::create_dir_all(&d);
-            #[cfg(not(target_os = "macos"))]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700));
-            }
+    impl Inner {
+        fn unguarded() -> Self {
+            Inner { _lock: None, listener: None }
         }
-        d
+    }
+
+    /// `d`, created (0700) when missing, if it is a real folder (not a link) that this user owns
+    /// and nobody else may use.
+    fn private_dir(d: PathBuf) -> Option<PathBuf> {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+        let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&d);
+        let m = std::fs::symlink_metadata(&d).ok()?;
+        (m.file_type().is_dir() && m.uid() == unsafe { libc::getuid() } && m.mode() & 0o777 == 0o700).then_some(d)
+    }
+
+    /// A folder only this user can use: ~/Library/Caches/DMonitor on macOS (macOS deletes old
+    /// files from the temp folder, also under a running app), the runtime folder or a private
+    /// folder in /tmp on Linux. None: there is no such folder, so run without the guard.
+    fn dir() -> Option<PathBuf> {
+        #[cfg(target_os = "macos")]
+        {
+            let home = std::env::var_os("HOME").filter(|v| !v.is_empty())?;
+            private_dir(PathBuf::from(home).join("Library/Caches/DMonitor"))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            // The runtime folder is only used when it is ours: under `sudo -E` it is the user's,
+            // and a lock root leaves there would lock the user out.
+            std::env::var_os("XDG_RUNTIME_DIR")
+                .filter(|v| !v.is_empty())
+                .and_then(|v| private_dir(PathBuf::from(v)))
+                .or_else(|| private_dir(std::env::temp_dir().join(format!("dmonitor-{}", unsafe { libc::getuid() }))))
+        }
     }
 
     /// Tests use their own files, so they never meet a DMonitor that is running.
     const STEM: &str = if cfg!(test) { "dmonitor-test" } else { "dmonitor" };
 
-    fn socket() -> PathBuf {
-        dir().join(format!("{}.sock", STEM))
+    fn socket(dir: &Path) -> PathBuf {
+        dir.join(format!("{}.sock", STEM))
+    }
+
+    /// flock works on a read-only file, so a lock file we may not write (left by a run as root,
+    /// or in a read-only or full folder) still does its job. Created when missing.
+    fn open_lock(p: &Path) -> Option<File> {
+        use std::os::unix::fs::OpenOptionsExt;
+        File::open(p).ok().or_else(|| std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).mode(0o600).open(p).ok())
     }
 
     pub fn acquire() -> Option<Inner> {
-        let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir().join(format!("{}.lock", STEM))).ok()?;
+        let Some(dir) = dir() else { return Some(Inner::unguarded()) };
+        let Some(lock) = open_lock(&dir.join(format!("{}.lock", STEM))) else { return Some(Inner::unguarded()) };
         if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            return None;
+            // Only a lock held by someone else means another DMonitor runs.
+            let held = std::io::Error::last_os_error().raw_os_error() == Some(libc::EWOULDBLOCK);
+            return if held { None } else { Some(Inner::unguarded()) };
         }
         // We hold the lock, so a socket file left over from a crash is stale.
-        let _ = std::fs::remove_file(socket());
-        let listener = UnixListener::bind(socket()).ok();
-        Some(Inner { _lock: lock, listener })
+        let sock = socket(&dir);
+        let _ = std::fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).ok();
+        Some(Inner { _lock: Some(lock), listener })
     }
 
     pub fn listen(inner: &Inner) {
@@ -190,7 +217,7 @@ mod imp {
     }
 
     pub fn signal() -> bool {
-        UnixStream::connect(socket()).and_then(|mut s| s.write_all(b"show")).is_ok()
+        dir().is_some_and(|d| UnixStream::connect(socket(&d)).and_then(|mut s| s.write_all(b"show")).is_ok())
     }
 }
 
