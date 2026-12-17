@@ -315,6 +315,10 @@ pub const PAIRS: &[(&str, &str)] = &[
     // Overview cards
     ("Show overview cards above the table", "Összegző kártyák a táblázat fölött"),
     ("Drive", "Meghajtó"),
+    ("Some settings could not be read and are back to their defaults; the rest are kept. The old file is saved as {}.", "Néhány beállítás nem volt olvasható, ezek az alapértékükre álltak, a többi megmaradt. A régi fájl mentve: {}."),
+    ("Click again to reset everything", "Kattints újra a teljes visszaállításhoz"),
+    ("Logging could not start: {}", "A naplózás nem indult el: {}"),
+    ("A template with this name already exists", "Már van ilyen nevű sablon"),
     ("Show the computer name", "Gépnév megjelenítése"),
     ("In the header, on snapshots and in copied text. Off by default: a computer's name often includes its owner's name, and snapshots are made to be shared.", "A fejlécben, a képeken és a másolt szövegben. Alapból kikapcsolva: a gép neve gyakran a tulajdonos nevét is tartalmazza, a képeket pedig megosztásra készítjük."),
     ("Click for the graph", "Kattints a grafikonért"),

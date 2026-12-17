@@ -49,6 +49,18 @@ pub struct GpuProvider {
     ticks: u32,
 }
 
+/// NVML from System32 by full path (where drivers since 2019 put it), not through the DLL search
+/// order of a process that runs elevated; older drivers keep it elsewhere, so then the usual way.
+fn load_nvml() -> Option<Nvml> {
+    let sys = super::win::system32_dir().join("nvml.dll");
+    if sys.is_file() {
+        if let Ok(n) = Nvml::builder().lib_path(sys.as_os_str()).init() {
+            return Some(n);
+        }
+    }
+    Nvml::init().ok()
+}
+
 fn list_adapters() -> Vec<Adapter> {
     let mut out = Vec::new();
     let Ok(factory) = (unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }) else { return out };
@@ -115,7 +127,7 @@ fn engine_label(ty: &str) -> Option<&'static str> {
 impl GpuProvider {
     pub fn new(use_nvml: bool) -> Self {
         let mut adapters = list_adapters();
-        let nvml = if use_nvml && adapters.iter().any(|a| a.vendor == 0x10DE) { Nvml::init().ok() } else { None };
+        let nvml = if use_nvml && adapters.iter().any(|a| a.vendor == 0x10DE) { load_nvml() } else { None };
         if let Some(nvml) = nvml.as_ref() {
             let count = nvml.device_count().unwrap_or(0);
             for idx in 0..count {

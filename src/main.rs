@@ -178,7 +178,17 @@ fn main() -> eframe::Result {
     // If the UAC prompt is declined, DMonitor simply continues without them.
     #[cfg(windows)]
     if !args.iter().any(|a| a == "--no-elevate") && !providers::win::is_elevated() && config::Config::load().run_as_admin {
-        let mut pass: Vec<String> = args.iter().skip(1).cloned().collect();
+        // This copy already waited for the old one (--wait-pid): the elevated copy must not wait
+        // for that process id again after the UAC prompt, when it may belong to something else.
+        let mut pass: Vec<String> = Vec::new();
+        let mut rest = args.iter().skip(1);
+        while let Some(a) = rest.next() {
+            if a == "--wait-pid" {
+                rest.next();
+            } else {
+                pass.push(a.clone());
+            }
+        }
         pass.push("--no-elevate".into()); // never loop
         drop(instance.take()); // let go, so the elevated copy becomes the instance
         // We were just started by the user: pass the right to come to the front on to the
@@ -220,7 +230,8 @@ fn main() -> eframe::Result {
         })
         .with_app_id("DMonitor")
         .with_inner_size([1040.0, 860.0])
-        .with_min_inner_size([720.0, 420.0])
+        // Room for the bars, the cards, a few table rows and the graph panel together.
+        .with_min_inner_size([720.0, 520.0])
         .with_icon(icon);
     // Started at sign-in with "Start minimized": open without taking the focus; the app then
     // minimizes the window or hides it in the tray right after its first frame.

@@ -3,7 +3,7 @@
 //! Functions are resolved through `nvapi_QueryInterface` by their well-known ids.
 
 use std::ffi::c_void;
-use windows::core::{s, w};
+use windows::core::s;
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
 type QueryInterface = unsafe extern "C" fn(u32) -> *const c_void;
@@ -119,7 +119,10 @@ unsafe fn resolve<T: Copy>(qi: QueryInterface, id: u32) -> Option<T> {
 impl NvApi {
     pub fn load() -> Option<Self> {
         unsafe {
-            let lib = LoadLibraryW(w!("nvapi64.dll")).ok()?;
+            // From System32 by full path, not the DLL search order (which starts with the exe's
+            // own folder) of a process that runs elevated.
+            let path = windows::core::HSTRING::from(super::win::system32_dir().join("nvapi64.dll").as_os_str());
+            let lib = LoadLibraryW(&path).ok()?;
             let qi_ptr = GetProcAddress(lib, s!("nvapi_QueryInterface"))?;
             let qi: QueryInterface = std::mem::transmute(qi_ptr);
             let init: FnInit = resolve(qi, ID_INITIALIZE)?;

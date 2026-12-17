@@ -35,6 +35,30 @@ pub fn reg_string(subkey: &str, value: &str) -> Option<String> {
     }
 }
 
+/// System32, from Windows itself. Never from %SystemRoot% or %windir%: any program the user runs
+/// can set those (HKCU\Environment), and an elevated DMonitor must not start a program from a
+/// folder such a program chose.
+pub fn system32_dir() -> std::path::PathBuf {
+    let mut buf = [0u16; 260];
+    let n = unsafe { windows::Win32::System::SystemInformation::GetSystemDirectoryW(Some(&mut buf)) } as usize;
+    if n > 0 && n < buf.len() {
+        std::path::PathBuf::from(String::from_utf16_lossy(&buf[..n]))
+    } else {
+        r"C:\Windows\System32".into()
+    }
+}
+
+/// The Windows folder (explorer.exe), from Windows itself, for the same reason.
+pub fn windows_dir() -> std::path::PathBuf {
+    system32_dir().parent().map(|p| p.to_path_buf()).unwrap_or_else(|| r"C:\Windows".into())
+}
+
+/// Program Files, from the machine's registry (only administrators can change it), not from
+/// %ProgramFiles%, which a program of this user can point at a folder it controls.
+pub fn program_files_dir() -> std::path::PathBuf {
+    reg_string(r"SOFTWARE\Microsoft\Windows\CurrentVersion", "ProgramFilesDir").map(std::path::PathBuf::from).unwrap_or_else(|| r"C:\Program Files".into())
+}
+
 pub fn is_elevated() -> bool {
     unsafe {
         let mut token = HANDLE::default();
@@ -108,7 +132,7 @@ pub fn reveal_in_explorer(path: &std::path::Path) {
     } else {
         format!("\"{}\"", path.display())
     };
-    let _ = std::process::Command::new("explorer.exe").raw_arg(arg).spawn();
+    let _ = std::process::Command::new(windows_dir().join("explorer.exe")).raw_arg(arg).spawn();
 }
 
 /// Open a file with its default application (e.g. an HTML report in the browser).

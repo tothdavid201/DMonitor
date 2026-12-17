@@ -38,7 +38,8 @@ impl Lang {
 
 impl Lang {
     /// The language a locale tag names ("hu", "hu-HU", "hu_HU.UTF-8"): Hungarian for `hu`,
-    /// English for anything else.
+    /// English for anything else. (Windows reads a language id instead.)
+    #[cfg_attr(windows, allow(dead_code))]
     pub fn from_tag(tag: &str) -> Lang {
         let primary = tag.trim().trim_matches('"').split(['-', '_', '.', '@']).next().unwrap_or("");
         if primary.eq_ignore_ascii_case("hu") { Lang::Hu } else { Lang::En }

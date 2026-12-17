@@ -64,6 +64,19 @@ fn incidents_dir() -> PathBuf {
     dir().join("incidents")
 }
 
+/// An incident id as DMonitor makes them ("2026-12-14_18-05-11_BlueScreen", "-2" when taken).
+/// Anything else, such as a path or ".." read from an edited incident.json, is refused.
+fn valid_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 100 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// None of Crash Watch's folders is a link. DMonitor often runs elevated (at sign-in without a
+/// prompt), and another program of this user could swap a folder for a link to a system folder
+/// to have files deleted or written there as administrator.
+fn folders_safe() -> bool {
+    [crate::config::app_dir(), dir(), incidents_dir(), blackbox_dir()].iter().all(|p| !crate::config::is_link(p))
+}
+
 fn blackbox_dir() -> PathBuf {
     dir().join("blackbox")
 }
@@ -186,6 +199,10 @@ impl CrashWatch {
         };
         if !opts.enabled {
             w.set_status(false, "Crash watch is turned off (Settings)");
+            return w;
+        }
+        if !folders_safe() {
+            w.set_status(false, "Crash watch is off: one of its folders has been replaced by a link");
             return w;
         }
         let _ = std::fs::create_dir_all(blackbox_dir());
@@ -343,7 +360,77 @@ impl CrashWatch {
     }
 }
 
+/// `needle` replaced by `with`, ignoring ASCII case (paths on Windows).
+fn replace_ci(hay: &str, needle: &str, with: &str) -> String {
+    if needle.is_empty() {
+        return hay.to_string();
+    }
+    if !needle.is_ascii() {
+        return hay.replace(needle, with);
+    }
+    // An ASCII needle only ever matches ASCII bytes, so every match is on character boundaries.
+    let (h, n) = (hay.as_bytes(), needle.as_bytes());
+    let mut out = String::with_capacity(hay.len());
+    let (mut i, mut last) = (0, 0);
+    while i + n.len() <= h.len() {
+        if h[i..i + n.len()].eq_ignore_ascii_case(n) {
+            out.push_str(&hay[last..i]);
+            out.push_str(with);
+            i += n.len();
+            last = i;
+        } else {
+            i += 1;
+        }
+    }
+    out.push_str(&hay[last..]);
+    out
+}
+
+/// Reports are made to be shared: the user's own folder, login name and computer name never go
+/// into one (event texts and error messages often carry paths such as C:\Users\<name>\…).
+fn redact_with(text: &str, home: Option<&str>, user: Option<&str>, computer: Option<&str>) -> String {
+    let mut s = text.to_string();
+    if let Some(home) = home.filter(|h| h.len() > 3) {
+        let tag = if cfg!(windows) { "%USERPROFILE%" } else { "~" };
+        s = replace_ci(&s, home, tag);
+        s = replace_ci(&s, &home.replace('\\', "/"), tag);
+    }
+    if let Some(user) = user.filter(|u| !u.is_empty()) {
+        for pre in ["\\Users\\", "/Users/", "/home/"] {
+            s = replace_ci(&s, &format!("{}{}", pre, user), &format!("{}<user>", pre));
+        }
+    }
+    if let Some(pc) = computer.filter(|c| c.len() >= 4) {
+        s = replace_ci(&s, pc, "<computer>");
+    }
+    s
+}
+
+fn redact(text: &str) -> String {
+    let (home, user) = if cfg!(windows) { ("USERPROFILE", "USERNAME") } else { ("HOME", "USER") };
+    let (home, user) = (std::env::var(home).ok(), std::env::var(user).ok());
+    let pc = crate::platform::computer_name();
+    redact_with(text, home.as_deref(), user.as_deref(), Some(pc.as_str()))
+}
+
+fn redact_incident(inc: &mut Incident) {
+    inc.title = redact(&inc.title);
+    inc.summary = redact(&inc.summary);
+    for f in &mut inc.findings {
+        f.title = redact(&f.title);
+        f.detail = redact(&f.detail);
+    }
+    for e in &mut inc.events {
+        e.source = redact(&e.source);
+        e.text = redact(&e.text);
+    }
+}
+
 fn save_incident(mut inc: Incident, rec: Option<&Recording>, keep: usize) -> Incident {
+    if !folders_safe() || !valid_id(&inc.id) {
+        return inc;
+    }
+    redact_incident(&mut inc);
     let base = incidents_dir();
     let _ = std::fs::create_dir_all(&base);
     let mut id = inc.id.clone();
@@ -364,13 +451,33 @@ fn save_incident(mut inc: Incident, rec: Option<&Recording>, keep: usize) -> Inc
     inc
 }
 
+/// Keep the newest `keep` incidents. Only DMonitor's own incident folders are ever deleted
+/// (a valid id, a real folder, an incident.json inside), and app crashes go before system
+/// crashes: an app that crashes every few seconds must not push out a blue screen's report.
 fn prune(keep: usize) {
-    let mut dirs: Vec<PathBuf> = std::fs::read_dir(incidents_dir()).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+    if !folders_safe() {
+        return;
+    }
+    let mut dirs: Vec<(bool, PathBuf)> = std::fs::read_dir(incidents_dir())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(valid_id) && !crate::config::is_link(p) && p.join("incident.json").is_file())
+        .map(|p| {
+            let system = std::fs::read_to_string(p.join("incident.json")).ok().and_then(|s| serde_json::from_str::<Incident>(&s).ok()).is_none_or(|i| i.after_restart);
+            (system, p)
+        })
+        .collect();
+    let keep = keep.max(1);
+    if dirs.len() <= keep {
+        return;
+    }
+    // App crashes first, oldest first (the names start with the time).
     dirs.sort();
-    if dirs.len() > keep.max(1) {
-        for d in &dirs[..dirs.len() - keep.max(1)] {
-            let _ = std::fs::remove_dir_all(d);
-        }
+    let extra = dirs.len() - keep;
+    for (_, d) in dirs.iter().take(extra) {
+        let _ = std::fs::remove_dir_all(d);
     }
 }
 
@@ -410,7 +517,8 @@ pub fn list() -> Vec<Incident> {
 }
 
 pub fn folder(id: &str) -> PathBuf {
-    incidents_dir().join(id)
+    // Ids come from incident.json files, which anyone can edit: never a path.
+    incidents_dir().join(if valid_id(id) { id } else { "invalid-id" })
 }
 
 pub fn report_path(id: &str) -> PathBuf {
@@ -420,17 +528,24 @@ pub fn report_path(id: &str) -> PathBuf {
 pub fn set_seen(inc: &Incident) {
     let mut i = inc.clone();
     i.seen = true;
-    let _ = std::fs::write(folder(&i.id).join("incident.json"), serde_json::to_string_pretty(&i).unwrap_or_default());
+    let f = folder(&i.id);
+    if valid_id(&i.id) && folders_safe() && !crate::config::is_link(&f) && f.join("incident.json").is_file() {
+        let _ = std::fs::write(f.join("incident.json"), serde_json::to_string_pretty(&i).unwrap_or_default());
+    }
 }
 
 pub fn delete(id: &str) {
-    if !id.is_empty() && !id.contains(['/', '\\', '.']) {
-        let _ = std::fs::remove_dir_all(folder(id));
+    let f = folder(id);
+    if valid_id(id) && folders_safe() && !crate::config::is_link(&f) {
+        let _ = std::fs::remove_dir_all(f);
     }
 }
 
 /// Mark this run as cleanly finished (called on normal exit).
 pub fn mark_clean() {
+    if !folders_safe() {
+        return;
+    }
     let p = dir().join("session.json");
     if let Some(mut s) = std::fs::read_to_string(&p).ok().and_then(|s| serde_json::from_str::<Session>(&s).ok()) {
         if s.pid == std::process::id() {
@@ -541,4 +656,28 @@ unsafe extern "system" fn exception_filter(info: *const windows::Win32::System::
         );
     }
     0 // EXCEPTION_CONTINUE_SEARCH: let Windows Error Reporting handle it as usual
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{redact_with, valid_id};
+
+    #[test]
+    fn reports_leave_out_the_user() {
+        let text = r"Faulting module C:\USERS\Anna\AppData\Local\app.dll; c:/users/anna/x.txt; \\ANNA-LAPTOP\share; /home/anna/a";
+        let out = redact_with(text, Some(r"C:\Users\Anna"), Some("anna"), Some("ANNA-LAPTOP"));
+        assert!(!out.to_lowercase().contains("anna"), "{out}");
+        assert!(out.contains(r"%USERPROFILE%\AppData") || out.contains(r"~\AppData"), "{out}");
+        assert!(out.contains("<computer>") && out.contains("/home/<user>"), "{out}");
+        // Short or empty values are left alone instead of blanking common words.
+        assert_eq!(redact_with("PC on", None, Some(""), Some("PC")), "PC on");
+    }
+
+    #[test]
+    fn incident_ids_are_never_paths() {
+        assert!(valid_id("2026-12-14_18-05-11_BlueScreen") && valid_id("2026-12-14_18-05-11_AppCrash-2"));
+        for bad in ["", "..", r"..\..\Windows", "a/b", "C:", "x y"] {
+            assert!(!valid_id(bad), "{bad}");
+        }
+    }
 }

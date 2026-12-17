@@ -18,9 +18,15 @@ pub fn full() -> String {
 }
 
 /// Write the text to a file in the temp folder and open it in the default text viewer.
+/// A new file with a name nobody can guess, never one that is already there: an elevated
+/// DMonitor must not write through a link another program put in the temp folder.
 pub fn open() -> std::io::Result<()> {
-    let path = std::env::temp_dir().join("DMonitor-licenses.txt");
-    std::fs::write(&path, full())?;
+    use std::io::Write;
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let path = std::env::temp_dir().join(format!("DMonitor-licenses-{}-{:x}.txt", std::process::id(), stamp));
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&path)?;
+    f.write_all(full().as_bytes())?;
+    drop(f);
     crate::platform::open_path(&path);
     Ok(())
 }

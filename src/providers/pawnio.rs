@@ -45,7 +45,9 @@ pub fn set_msr_active(on: bool) {
 /// Folder of the installed PawnIO (contains PawnIOLib.dll), if any.
 pub fn install_dir() -> Option<PathBuf> {
     let from_reg = super::win::reg_string(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\PawnIO", "InstallLocation").map(PathBuf::from);
-    let default = std::env::var_os("ProgramFiles").map(|p| PathBuf::from(p).join("PawnIO"));
+    // Not %ProgramFiles%: an elevated DMonitor loads this DLL, and a program of this user could
+    // point that variable at its own folder.
+    let default = Some(super::win::program_files_dir().join("PawnIO"));
     [from_reg, default].into_iter().flatten().find(|d| d.join("PawnIOLib.dll").exists())
 }
 
@@ -142,8 +144,9 @@ pub fn is_intel_cpu() -> bool {
 
 /// Install PawnIO with winget in a visible console window (the user confirms there).
 pub fn launch_installer() -> bool {
-    std::process::Command::new("cmd")
-        .args(["/c", "start", "PawnIO setup", "cmd", "/k", "winget install --id namazso.PawnIO -e && echo. && echo PawnIO installed - restart DMonitor."])
+    let cmd = super::win::system32_dir().join("cmd.exe");
+    std::process::Command::new(&cmd)
+        .args(["/c", "start", "PawnIO setup", &cmd.display().to_string(), "/k", "winget install --id namazso.PawnIO -e && echo. && echo PawnIO installed - restart DMonitor."])
         .spawn()
         .is_ok()
 }

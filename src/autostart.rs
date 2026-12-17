@@ -47,8 +47,8 @@ mod imp {
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     fn schtasks(args: &[&str]) -> std::io::Result<Output> {
-        let root = std::env::var_os("SystemRoot").map(std::path::PathBuf::from).unwrap_or_else(|| r"C:\Windows".into());
-        Command::new(root.join("System32").join("schtasks.exe")).args(args).stdin(Stdio::null()).creation_flags(CREATE_NO_WINDOW).output()
+        // From Windows, not %SystemRoot%: this also runs elevated at sign-in.
+        Command::new(crate::providers::win::system32_dir().join("schtasks.exe")).args(args).stdin(Stdio::null()).creation_flags(CREATE_NO_WINDOW).output()
     }
 
     fn task_exists() -> bool {
@@ -106,7 +106,9 @@ mod imp {
     const MARKER: &str = "Copied by DMonitor for starting at sign-in.txt";
 
     fn program_files() -> std::path::PathBuf {
-        std::env::var_os("ProgramFiles").map(std::path::PathBuf::from).unwrap_or_else(|| r"C:\Program Files".into())
+        // From the machine's registry, not %ProgramFiles%, which a program of this user could
+        // point at its own folder: the elevated task would then run a file it can replace.
+        crate::providers::win::program_files_dir()
     }
 
     fn inside(path: &std::path::Path, dir: &std::path::Path) -> bool {

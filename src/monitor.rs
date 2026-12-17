@@ -22,11 +22,13 @@ pub struct Snapshot {
     pub time: DateTime<Local>,
     pub sample_ms: f64,
     pub logging: Option<PathBuf>,
+    /// Why the last "start logging" failed (the folder is gone or not writable).
+    pub log_error: Option<String>,
 }
 
 impl Snapshot {
     fn empty() -> Self {
-        Self { hardware: Vec::new(), tick: 0, time: Local::now(), sample_ms: 0.0, logging: None }
+        Self { hardware: Vec::new(), tick: 0, time: Local::now(), sample_ms: 0.0, logging: None, log_error: None }
     }
 
     pub fn find(&self, id: &str) -> Option<(&Hardware, &Sensor)> {
@@ -186,22 +188,30 @@ fn run(
     let mut tick: u64 = 0;
     let mut logger: Option<Logger> = None;
     let mut pending_log: Option<PathBuf> = None;
-    // Prime rate counters so the first visible sample is meaningful.
-    {
+    let mut log_error: Option<String> = None;
+    // A provider that panicked is left out from then on: one broken sensor source must not stop
+    // every reading (the panic is still recorded for Crash Watch by the panic hook).
+    let mut broken: Vec<bool> = vec![false; providers.len()];
+    // Prime rate counters so the first visible sample is meaningful (at start and after the
+    // providers are rebuilt).
+    let prime = |providers: &mut Vec<Box<dyn providers::Provider>>| {
         let mut tmp = Vec::new();
         for p in providers.iter_mut() {
-            p.update(&mut tmp);
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.update(&mut tmp)));
         }
         std::thread::sleep(Duration::from_millis(300));
-    }
+    };
+    prime(&mut providers);
     // Analyse how the previous session ended, then start the black-box recorder.
     let mut watch = CrashWatch::start(crash_opts, crash_shared);
     ctx.request_repaint();
     loop {
         let start = Instant::now();
         let mut list = Vec::new();
-        for p in providers.iter_mut() {
-            p.update(&mut list);
+        for (p, broken) in providers.iter_mut().zip(broken.iter_mut()) {
+            if !*broken && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.update(&mut list))).is_err() {
+                *broken = true;
+            }
         }
         let mut hardware = providers::merge(list);
         tick += 1;
@@ -210,6 +220,11 @@ fn run(
             for g in &mut hw.groups {
                 for s in &mut g.sensors {
                     s.for_each_mut(&mut |s: &mut Sensor| {
+                        // NaN or infinity (e.g. a battery that reports a full capacity of 0)
+                        // is no reading: it would stick in the average and the graph.
+                        if s.value.is_some_and(|v| !v.is_finite()) {
+                            s.value = None;
+                        }
                         let a = acc.entry(s.id.clone()).or_insert_with(|| Acc {
                             min: f64::INFINITY,
                             max: f64::NEG_INFINITY,
@@ -245,8 +260,11 @@ fn run(
         let now = Local::now();
         if let Some(path) = pending_log.take() {
             match Logger::create(path, &hardware) {
-                Ok(l) => logger = Some(l),
-                Err(e) => eprintln!("log error: {e}"),
+                Ok(l) => {
+                    logger = Some(l);
+                    log_error = None;
+                }
+                Err(e) => log_error = Some(e.to_string()),
             }
         }
         if let Some(l) = logger.as_mut() {
@@ -259,6 +277,7 @@ fn run(
             time: now,
             sample_ms: start.elapsed().as_secs_f64() * 1000.0,
             logging: logger.as_ref().map(|l| l.path.clone()),
+            log_error: log_error.clone(),
         };
         *shared.lock().unwrap() = Arc::new(snap);
         ctx.request_repaint();
@@ -273,12 +292,17 @@ fn run(
             match rx.recv_timeout(deadline - now) {
                 Ok(Command::SetInterval(d)) => interval = d,
                 Ok(Command::ResetStats) => acc.clear(),
-                Ok(Command::StartLog(p)) => pending_log = Some(p),
+                Ok(Command::StartLog(p)) => {
+                    pending_log = Some(p);
+                    log_error = None;
+                }
                 Ok(Command::StopLog) => logger = None,
                 Ok(Command::SetNvml(on)) => {
                     if on != opts.nvml {
                         opts.nvml = on;
                         providers = providers::create_all(&opts);
+                        broken = vec![false; providers.len()];
+                        prime(&mut providers);
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => break,

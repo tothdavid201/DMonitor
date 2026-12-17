@@ -227,7 +227,8 @@ pub struct DMonitorApp {
     toast: Option<Toast>,
     show_settings: bool,
     save_dialog: Option<SaveDialog>,
-    rename: Option<(usize, String)>,
+    /// Template being renamed: its current name and the name typed so far.
+    rename: Option<(String, String)>,
     dirty: Option<Instant>,
     elevated: bool,
     computer: String,
@@ -256,6 +257,8 @@ pub struct DMonitorApp {
     tray: crate::tray::Tray,
     /// "Quit" from the tray menu: let the window close even with "keep running in the tray".
     quitting: bool,
+    /// "Reset all settings" was clicked once (a second click within 5 s resets).
+    reset_armed: Option<Instant>,
     /// The window is hidden in the tray.
     in_tray: bool,
     tray_shown_at: Option<Instant>,
@@ -332,6 +335,7 @@ impl DMonitorApp {
             update_open: false,
             tray: crate::tray::Tray::new(&cc.egui_ctx),
             quitting: false,
+            reset_armed: None,
             in_tray: false,
             tray_shown_at: None,
             start_pending: START_HIDDEN.get().copied().unwrap_or(false),
@@ -352,6 +356,13 @@ impl DMonitorApp {
             }
             app.cfg.privacy_seen = true;
             app.mark_dirty();
+        }
+        if let Some(kept) = crate::config::UNREADABLE_KEPT.get() {
+            let name = kept.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            app.toast(tr!("Some settings could not be read and are back to their defaults; the rest are kept. The old file is saved as {}.", name), Some(kept.clone()), true);
+            if let Some(toast) = app.toast.as_mut() {
+                toast.until = Instant::now() + Duration::from_secs(15);
+            }
         }
         app
     }
@@ -525,14 +536,7 @@ impl DMonitorApp {
             let color = if !self.cfg.color_values {
                 TILE_NEUTRAL
             } else if charge.is_some() {
-                // A battery: full is good, empty is the warning.
-                if v >= 50.0 {
-                    OK
-                } else if v >= 20.0 {
-                    WARN
-                } else {
-                    HOT
-                }
+                charge_color(v)
             } else {
                 theme::load_scale(v)
             };
@@ -881,7 +885,10 @@ impl DMonitorApp {
         } else {
             match s.unit {
                 Unit::Celsius => theme::temp_scale(v, self.cfg.warn_temp, self.cfg.hot_temp),
-                Unit::Percent => theme::load_scale(v),
+                // A battery at 100 % is good news, not a hot tile: charge has its own scale, and
+                // only loads take the load colors (a drive's health or a fan level stays plain).
+                Unit::Percent if s.id.ends_with("/charge") => charge_color(v),
+                Unit::Percent if s.kind == SensorKind::Utilization => theme::load_scale(v),
                 _ => TILE_NEUTRAL,
             }
         };
@@ -1313,7 +1320,8 @@ impl DMonitorApp {
                         ui.close();
                     }
                     if ui.button(format!("{}  {}", ph::PENCIL_SIMPLE, t("Rename…"))).clicked() {
-                        self.rename = Some((i, tp.name.clone()));
+                        // Start from the name as shown (a built-in one in the current language).
+                        self.rename = Some((tp.name.clone(), td(&tp.name).to_string()));
                         ui.close();
                     }
                     let label = if is_startup { format!("{}  {}", ph::CHECK, t("Unset startup template")) } else { format!("{}  {}", ph::ROCKET, t("Open on startup")) };
@@ -1519,6 +1527,9 @@ impl DMonitorApp {
         let ctx = ui.ctx().clone();
         let compact = self.cfg.compact;
         let (h_hw, h_group, h_sensor) = if compact { (28.0, 22.0, 20.0) } else { (32.0, 25.0, 23.0) };
+        // While searching every device and group is shown open: a click would only collapse
+        // it silently for later (and mark the template modified), so it does nothing.
+        let searching = !self.search.trim().is_empty();
 
         if snap.tick == 0 {
             ui.centered_and_justified(|ui| {
@@ -1639,7 +1650,7 @@ impl DMonitorApp {
                         } else {
                             resp
                         };
-                        if resp.clicked() {
+                        if resp.clicked() && !searching {
                             actions.push(Action::ToggleOpen(hw.id.clone(), !open));
                         }
                         resp.context_menu(|ui| {
@@ -1715,7 +1726,7 @@ impl DMonitorApp {
                         } else {
                             resp
                         };
-                        if resp.clicked() {
+                        if resp.clicked() && !searching {
                             if shift {
                                 actions.push(Action::ToggleKindEverywhere(g.kind, !open));
                             } else {
@@ -2343,9 +2354,13 @@ impl DMonitorApp {
         }
 
         // Rename
-        if let Some((i, mut name)) = self.rename.take() {
+        // By the template's name, not its place in the list: the dialog is not modal, and a
+        // template deleted or moved meanwhile must not get the new name instead.
+        if let Some((old_name, mut name)) = self.rename.take() {
             let mut keep = true;
             let mut ok = false;
+            let index = self.cfg.templates.iter().position(|tp| tp.name == old_name);
+            let taken = self.cfg.templates.iter().any(|tp| tp.name != old_name && tp.name.eq_ignore_ascii_case(name.trim()));
             egui::Window::new(t("Rename template"))
                 .collapsible(false)
                 .resizable(false)
@@ -2356,8 +2371,11 @@ impl DMonitorApp {
                     if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                         ok = true;
                     }
+                    if taken {
+                        ui.label(RichText::new(t("A template with this name already exists")).size(11.5).color(WARN));
+                    }
                     ui.horizontal(|ui| {
-                        if ui.button(t("Rename")).clicked() {
+                        if ui.add_enabled(!taken, egui::Button::new(t("Rename"))).clicked() {
                             ok = true;
                         }
                         if ui.button(t("Cancel")).clicked() {
@@ -2365,7 +2383,10 @@ impl DMonitorApp {
                         }
                     });
                 });
-            if ok && !name.trim().is_empty() && i < self.cfg.templates.len() {
+            if index.is_none() {
+                keep = false; // the template is gone
+            }
+            if let Some(i) = index.filter(|_| ok && !taken && !name.trim().is_empty()) {
                 let old = std::mem::replace(&mut self.cfg.templates[i].name, name.trim().to_string());
                 let new = self.cfg.templates[i].name.clone();
                 if self.cfg.active_template.as_deref() == Some(old.as_str()) {
@@ -2378,7 +2399,7 @@ impl DMonitorApp {
                 keep = false;
             }
             if keep {
-                self.rename = Some((i, name));
+                self.rename = Some((old_name, name));
             }
         }
 
@@ -2393,7 +2414,13 @@ impl DMonitorApp {
                 .default_width(420.0)
                 .anchor(Align2::RIGHT_TOP, vec2(-16.0, 70.0))
                 .show(ctx, |ui| {
-                    egui::ScrollArea::vertical().id_salt("settings-scroll").max_height(max_h).auto_shrink([false, true]).show(ui, |ui| self.settings_ui(ui));
+                    // min_scrolled_height: use the room there is (it shrank to about half the window).
+                    egui::ScrollArea::vertical()
+                        .id_salt("settings-scroll")
+                        .max_height(max_h)
+                        .min_scrolled_height(max_h)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| self.settings_ui(ui));
                 });
             self.show_settings = open;
         }
@@ -2510,10 +2537,23 @@ impl DMonitorApp {
                 }
                 self.mark_dirty();
             }
-            if ui.button(RichText::new(t("Reset all settings")).color(HOT)).clicked() {
-                self.cfg = Config::default();
-                self.monitor.send(Command::SetInterval(Duration::from_millis(self.cfg.refresh_ms)));
-                self.mark_dirty();
+            // Two clicks: it erases templates, favorites and the tray setup. The language, the
+            // privacy note and "Always start as administrator" (the sign-in entry follows it)
+            // stay as they are.
+            let armed = self.reset_armed.is_some_and(|t| t.elapsed() < Duration::from_secs(5));
+            let label = if armed { t("Click again to reset everything") } else { t("Reset all settings") };
+            if ui.button(RichText::new(label).color(HOT)).clicked() {
+                if armed {
+                    let keep = (self.cfg.language, self.cfg.privacy_seen, self.cfg.run_as_admin);
+                    self.cfg = Config::default();
+                    (self.cfg.language, self.cfg.privacy_seen, self.cfg.run_as_admin) = keep;
+                    self.monitor.send(Command::SetInterval(Duration::from_millis(self.cfg.refresh_ms)));
+                    self.monitor.send(Command::SetNvml(self.cfg.nvml));
+                    self.mark_dirty();
+                    self.reset_armed = None;
+                } else {
+                    self.reset_armed = Some(Instant::now());
+                }
             }
         });
         let mut portable = crate::config::is_portable();
@@ -2946,6 +2986,18 @@ impl eframe::App for DMonitorApp {
     /// Runs before every frame and, unlike `ui`, also while the window is minimized.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.tray_poll(ctx);
+        // Here rather than in `ui`, which does not run while the window is hidden in the tray:
+        // an update that finishes downloading then still restarts into the new version, and a
+        // change made from the tray menu is still saved.
+        self.update_poll(ctx);
+        if let Some(t) = self.dirty {
+            if t.elapsed() > Duration::from_millis(800) {
+                self.cfg.save();
+                self.dirty = None;
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(900));
+            }
+        }
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
@@ -2978,8 +3030,12 @@ impl eframe::App for DMonitorApp {
             }
         }
         self.snap = self.monitor.snapshot();
+        // "Logging to …" was said before the file existed: say so when it could not be made.
+        if let (Some(e), Some(_)) = (self.snap.log_error.clone(), self.log_started) {
+            self.log_started = None;
+            self.toast(tr!("Logging could not start: {}", e), None, true);
+        }
         self.crash_poll();
-        self.update_poll(&ctx);
         if let Some(d) = SELFTEST_PANIC_AFTER.get() {
             if self.started.elapsed() > *d {
                 panic!("DMonitor self-test panic (DMONITOR_SELFTEST_PANIC)");
@@ -3016,7 +3072,8 @@ impl eframe::App for DMonitorApp {
             .show_separator_line(true)
             .show(ui, |ui| self.filter_bar(ui));
         egui::Panel::bottom("status").frame(bar(Margin::symmetric(14, 5))).show(ui, |ui| self.status_bar(ui));
-        if self.cfg.show_overview {
+        // In a short window the cards give way to the table (they would leave it no room).
+        if self.cfg.show_overview && ctx.content_rect().height() >= 600.0 {
             egui::Panel::top("overview")
                 .frame(Frame::NONE.fill(BG).inner_margin(Margin { left: 14, right: 14, top: 10, bottom: 4 }))
                 .show_separator_line(false)
@@ -3038,15 +3095,6 @@ impl eframe::App for DMonitorApp {
         self.crash_window(&ctx);
         self.update_window(&ctx);
         self.toast_ui(&ctx);
-
-        if let Some(t) = self.dirty {
-            if t.elapsed() > Duration::from_millis(800) {
-                self.cfg.save();
-                self.dirty = None;
-            } else {
-                ctx.request_repaint_after(Duration::from_millis(900));
-            }
-        }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -3068,6 +3116,17 @@ fn tray_capable(s: &Sensor) -> bool {
 }
 
 /// A load ring: a faint track, the filled part in `color` from the top, clockwise, the value inside.
+/// A battery's charge: full is good, empty is the warning (the card's ring and the tray tile).
+fn charge_color(v: f64) -> Color32 {
+    if v >= 50.0 {
+        OK
+    } else if v >= 20.0 {
+        WARN
+    } else {
+        HOT
+    }
+}
+
 fn load_ring(p: &egui::Painter, c: Pos2, r: f32, w: f32, frac: f32, color: Color32, label: &str) {
     p.circle_stroke(c, r, Stroke::new(w, Color32::from_rgb(0x26, 0x2F, 0x40)));
     let frac = frac.clamp(0.0, 1.0);
@@ -3107,7 +3166,13 @@ fn icon_button(ui: &mut Ui, icon: &str, tip: &str, active: bool) -> egui::Respon
     let b = egui::Button::new(RichText::new(icon).size(17.0).color(if active { ACCENT } else { TEXT }))
         .min_size(vec2(32.0, 30.0))
         .fill(if active { ACCENT.linear_multiply(0.15) } else { ui.visuals().widgets.inactive.weak_bg_fill });
-    ui.add(b).on_hover_text(tip)
+    let r = ui.add(b);
+    // The icon is a symbol-font glyph: give screen readers (and UI automation) the tooltip's
+    // first line as the button's name instead.
+    let name = tip.lines().next().unwrap_or(tip).trim().to_string();
+    let enabled = ui.is_enabled();
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, &name));
+    r.on_hover_text(tip)
 }
 
 fn small_button(ui: &mut Ui, label: &str, tip: &str) -> egui::Response {

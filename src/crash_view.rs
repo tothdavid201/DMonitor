@@ -46,7 +46,7 @@ fn forward_fill(v: &[f32]) -> Vec<f32> {
         .collect()
 }
 
-fn summary_text(inc: &Incident) -> String {
+fn summary_text(inc: &Incident, fahrenheit: bool) -> String {
     let mut s = format!("{}\n{} · {}\n\n{}\n\n", inc.title, inc.kind.label(), local_time(inc.time_ms), inc.summary);
     s.push_str(t("Likely causes & observations:\n"));
     for f in &inc.findings {
@@ -61,7 +61,7 @@ fn summary_text(inc: &Incident) -> String {
     if !inc.stats.is_empty() {
         s.push_str(t("\nFinal readings (last / max 30 s / max 5 min):\n"));
         for k in &inc.stats {
-            let f = |v: Option<f32>| v.map(|x| k.unit.format(x as f64, false)).unwrap_or("–".into());
+            let f = |v: Option<f32>| v.map(|x| k.unit.format(x as f64, fahrenheit)).unwrap_or("–".into());
             s.push_str(&format!("- {} › {}: {} / {} / {}\n", k.device, k.name, f(k.last), f(k.max_final), f(k.max)));
         }
     }
@@ -278,7 +278,7 @@ impl DMonitorApp {
                 platform::reveal_in_explorer(&crash::report_path(&inc.id));
             }
             if ui.button(format!("{}  {}", ph::COPY, t("Copy as text"))).clicked() {
-                ui.ctx().copy_text(summary_text(inc));
+                ui.ctx().copy_text(summary_text(inc, self.cfg.fahrenheit));
                 self.toast(t("Report copied to clipboard"), None, false);
             }
             if ui.button(RichText::new(format!("{}  {}", ph::TRASH, t("Delete"))).color(HOT)).clicked() {
@@ -357,7 +357,13 @@ impl DMonitorApp {
                             ui.set_width(cw);
                             ui.label(RichText::new(&se.label).size(12.0).color(TEXT_DIM));
                             let (rect, resp) = ui.allocate_exact_size(vec2(cw, 120.0), Sense::hover());
-                            big_chart(ui, rect, &forward_fill(&se.values), kind_color(se.kind), se.unit, self.cfg.fahrenheit, resp.hover_pos(), 1000);
+                            // The recorder writes a row every sample (once a second or slower), so
+                            // the time axis comes from the recording's own span.
+                            let step = match (inc.window_start_ms, inc.window_end_ms) {
+                                (Some(a), Some(b)) if b > a && se.values.len() > 1 => ((b - a) as u64 / (se.values.len() as u64 - 1)).clamp(250, 60_000),
+                                _ => 1000,
+                            };
+                            big_chart(ui, rect, &forward_fill(&se.values), kind_color(se.kind), se.unit, self.cfg.fahrenheit, resp.hover_pos(), step);
                             let p = ui.painter();
                             p.vline(rect.right() - 12.0, egui::Rangef::new(rect.top() + 8.0, rect.bottom() - 20.0), Stroke::new(1.5, HOT.linear_multiply(0.8)));
                         });

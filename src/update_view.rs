@@ -73,9 +73,13 @@ impl DMonitorApp {
                 self.update_manual = false;
                 self.toast(tr!("DMonitor {} is the latest version", update::CURRENT), None, false);
             }
-            State::Failed(e) if self.update_manual && !self.update_open => {
+            State::Failed(e) => {
+                // The update window shows the error itself; either way the manual check is over
+                // (left set, the next automatic check would toast as if asked for).
+                if self.update_manual && !self.update_open {
+                    self.toast(tr!("Update check failed: {}", e), None, true);
+                }
                 self.update_manual = false;
-                self.toast(tr!("Update check failed: {}", e), None, true);
             }
             State::Installed(r) => {
                 self.cfg.save();

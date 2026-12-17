@@ -152,28 +152,56 @@ fn query_nvme_health(h: HANDLE) -> Option<NvmeHealth> {
     })
 }
 
+/// A drive as found by the last scan. No handle is kept open between samples: an open handle
+/// can keep Windows from safely removing a USB disk, and the scan is repeated so drives plugged
+/// in (or out) later are noticed.
 struct Drive {
     index: u32,
-    handle: HANDLE,
-    smart_handle: Option<HANDLE>,
     name: String,
     serial: String,
     nvme: bool,
+    /// The NVMe SMART log needs a read/write handle on this system.
+    smart_rw: bool,
 }
 
-impl Drop for Drive {
+/// Closes the handle when it goes out of scope.
+struct Opened(HANDLE);
+
+impl Drop for Opened {
     fn drop(&mut self) {
         unsafe {
-            let _ = CloseHandle(self.handle);
-            if let Some(h) = self.smart_handle {
-                let _ = CloseHandle(h);
-            }
+            let _ = CloseHandle(self.0);
         }
     }
 }
 
+/// Every physical drive with its name, serial and how to read its health.
+fn scan_drives() -> Vec<Drive> {
+    let mut drives = Vec::new();
+    for index in 0..24u32 {
+        let Some(handle) = open_drive(index, 0).map(Opened) else { continue };
+        let Some(desc) = query_descriptor(handle.0) else { continue };
+        let nvme = desc.bus == BUS_NVME;
+        // SMART log needs read/write access on most systems (admin); fall back to the plain handle.
+        let smart_rw = nvme
+            && query_nvme_health(handle.0).is_none()
+            && open_drive(index, GENERIC_READ.0 | GENERIC_WRITE.0).map(Opened).is_some_and(|h| query_nvme_health(h.0).is_some());
+        let vendor = desc.vendor.trim();
+        let mut name = desc.product.clone();
+        if !vendor.is_empty() && !vendor.eq_ignore_ascii_case("nvme") && !name.to_lowercase().contains(&vendor.to_lowercase()) {
+            name = format!("{} {}", vendor, name);
+        }
+        if name.is_empty() {
+            name = format!("Disk {}", index);
+        }
+        drives.push(Drive { index, name, serial: desc.serial, nvme, smart_rw });
+    }
+    drives
+}
+
 pub struct StorageProvider {
     drives: Vec<Drive>,
+    scanned: std::time::Instant,
     q: Option<PdhQuery>,
     c_idle: Option<CounterId>,
     c_rb: Option<CounterId>,
@@ -185,44 +213,7 @@ pub struct StorageProvider {
 
 impl StorageProvider {
     pub fn new() -> Self {
-        let mut drives = Vec::new();
-        for index in 0..24u32 {
-            let Some(handle) = open_drive(index, 0) else { continue };
-            let Some(desc) = query_descriptor(handle) else {
-                unsafe {
-                    let _ = CloseHandle(handle);
-                }
-                continue;
-            };
-            let nvme = desc.bus == BUS_NVME;
-            // SMART log needs read/write access on most systems (admin); fall back to the plain handle.
-            let mut smart_handle = None;
-            if nvme {
-                if query_nvme_health(handle).is_none() {
-                    if let Some(h) = open_drive(index, GENERIC_READ.0 | GENERIC_WRITE.0) {
-                        if query_nvme_health(h).is_some() {
-                            smart_handle = Some(h);
-                        } else {
-                            unsafe {
-                                let _ = CloseHandle(h);
-                            }
-                        }
-                    }
-                }
-            }
-            let vendor = desc.vendor.trim();
-            let mut name = desc.product.clone();
-            if !vendor.is_empty()
-                && !vendor.eq_ignore_ascii_case("nvme")
-                && !name.to_lowercase().contains(&vendor.to_lowercase())
-            {
-                name = format!("{} {}", vendor, name);
-            }
-            if name.is_empty() {
-                name = format!("Disk {}", index);
-            }
-            drives.push(Drive { index, handle, smart_handle, name, serial: desc.serial, nvme });
-        }
+        let drives = scan_drives();
         let mut q = PdhQuery::new();
         let mut ids = [None; 6];
         if let Some(q) = q.as_mut() {
@@ -241,6 +232,7 @@ impl StorageProvider {
         }
         Self {
             drives,
+            scanned: std::time::Instant::now(),
             q,
             c_idle: ids[0],
             c_rb: ids[1],
@@ -260,6 +252,10 @@ fn disk_index(instance: &str) -> Option<(u32, Vec<String>)> {
 
 impl Provider for StorageProvider {
     fn update(&mut self, out: &mut Vec<Hardware>) {
+        if self.scanned.elapsed() > std::time::Duration::from_secs(30) {
+            self.drives = scan_drives();
+            self.scanned = std::time::Instant::now();
+        }
         let mut arrays: [Vec<(String, f64)>; 6] = Default::default();
         if let Some(q) = self.q.as_ref() {
             q.collect();
@@ -283,6 +279,9 @@ impl Provider for StorageProvider {
         };
 
         for d in &self.drives {
+            // Opened for this sample only (see `Drive`); a drive that is gone is skipped until
+            // the next scan drops it.
+            let Some(handle) = open_drive(d.index, 0).map(Opened) else { continue };
             let id_key = if d.serial.is_empty() { format!("disk{}", d.index) } else { d.serial.clone() };
             let mut hw = Hardware::new(format!("disk/{}", id_key), d.name.clone(), HardwareKind::Storage);
             hw.tooltip = Some(format!(
@@ -290,7 +289,11 @@ impl Provider for StorageProvider {
                 d.index,
                 if d.serial.is_empty() { String::new() } else { format!("  ·  S/N {}", d.serial) }
             ));
-            let smart = if d.nvme { query_nvme_health(d.smart_handle.unwrap_or(d.handle)) } else { None };
+            let smart = match (d.nvme, d.smart_rw) {
+                (false, _) => None,
+                (true, false) => query_nvme_health(handle.0),
+                (true, true) => open_drive(d.index, GENERIC_READ.0 | GENERIC_WRITE.0).map(Opened).and_then(|h| query_nvme_health(h.0)),
+            };
 
             // Temperatures
             if let Some(s) = smart.as_ref() {
@@ -306,7 +309,7 @@ impl Provider for StorageProvider {
                         );
                     }
                 }
-            } else if let Some(t) = query_temperature(d.handle) {
+            } else if let Some(t) = query_temperature(handle.0) {
                 hw.add(SensorKind::Temperature, "composite", "Assembly", Unit::Celsius, Some(t));
             }
 

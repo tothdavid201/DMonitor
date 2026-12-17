@@ -431,6 +431,66 @@ fn migrate_gpu_ids(text: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(out)
 }
 
+/// A link (symlink, junction or other reparse point) in place of a folder DMonitor writes to.
+/// DMonitor often runs elevated, and another program of the same user could point such a link
+/// at a system folder to have files written or deleted there as administrator.
+pub fn is_link(p: &std::path::Path) -> bool {
+    match std::fs::symlink_metadata(p) {
+        #[cfg(windows)]
+        Ok(m) => {
+            use std::os::windows::fs::MetadataExt;
+            m.file_attributes() & 0x400 != 0 // FILE_ATTRIBUTE_REPARSE_POINT
+        }
+        #[cfg(not(windows))]
+        Ok(m) => m.file_type().is_symlink(),
+        Err(_) => false,
+    }
+}
+
+/// Where the unreadable settings file was copied, when this start found one (shown once).
+pub static UNREADABLE_KEPT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Keep a copy of a settings file that does not read, once per run.
+fn keep_unreadable(path: &std::path::Path) {
+    if UNREADABLE_KEPT.get().is_some() || path.parent().is_none_or(is_link) {
+        return;
+    }
+    let copy = path.with_extension(format!("unreadable-{}.json", chrono::Local::now().format("%Y%m%d-%H%M%S")));
+    if std::fs::copy(path, &copy).is_ok() {
+        let _ = UNREADABLE_KEPT.set(copy);
+    }
+}
+
+/// Settings from text that does not read as a whole (a hand edit, a value a newer version
+/// wrote): every top-level setting that still reads is kept, and of a list (templates,
+/// favorites…) every item that does.
+fn lenient(text: &str) -> Option<Config> {
+    use serde_json::Value;
+    let Value::Object(user) = serde_json::from_str::<Value>(text).ok()? else { return None };
+    let mut merged = serde_json::to_value(Config::default()).ok()?;
+    let reads = |v: &Value| serde_json::from_value::<Config>(v.clone()).is_ok();
+    for (k, v) in user {
+        let mut trial = merged.clone();
+        trial[k.as_str()] = v.clone();
+        if reads(&trial) {
+            merged = trial;
+        } else if let Value::Array(items) = v {
+            let mut kept = Vec::new();
+            for item in items {
+                trial[k.as_str()] = Value::Array(vec![item.clone()]);
+                if reads(&trial) {
+                    kept.push(item);
+                }
+            }
+            trial[k.as_str()] = Value::Array(kept);
+            if reads(&trial) {
+                merged = trial;
+            }
+        }
+    }
+    serde_json::from_value(merged).ok()
+}
+
 impl Config {
     pub fn path() -> PathBuf {
         match portable_path().filter(|p| p.exists()) {
@@ -440,10 +500,24 @@ impl Config {
     }
 
     pub fn load() -> Self {
-        let text = std::fs::read_to_string(Self::path()).ok().map(|s| migrate_gpu_ids(&s).into_owned());
+        let path = Self::path();
+        let text = std::fs::read_to_string(&path).ok().map(|s| migrate_gpu_ids(&s).into_owned());
         // A language the user picked is kept; without one (the first start) follow the system.
         let picked = text.as_deref().and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok()).is_some_and(|v| v.get("language").is_some());
-        let mut cfg: Config = text.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        let mut cfg: Config = match text.as_deref().map(serde_json::from_str::<Config>) {
+            None => Config::default(),
+            Some(Ok(c)) => c,
+            // Never start over with defaults (the next save would erase the user's templates,
+            // favorites and tray setup): keep a copy of the file, keep every setting that still
+            // reads, and fall back to the last good file if nothing does.
+            Some(Err(_)) => {
+                keep_unreadable(&path);
+                text.as_deref()
+                    .and_then(lenient)
+                    .or_else(|| std::fs::read_to_string(path.with_extension("json.bak")).ok().and_then(|s| serde_json::from_str(&migrate_gpu_ids(&s)).ok()))
+                    .unwrap_or_default()
+            }
+        };
         if !picked {
             cfg.language = crate::i18n::system_language();
         }
@@ -465,16 +539,36 @@ impl Config {
     }
 
     pub fn save(&self) {
+        use std::io::Write;
         let path = Self::path();
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
+        let Some(dir) = path.parent() else { return };
+        // An elevated DMonitor never writes through a link another program put in place of
+        // its folder (it could point at a system folder).
+        if is_link(dir) {
+            return;
         }
-        if let Ok(s) = serde_json::to_string_pretty(self) {
-            let tmp = path.with_extension("json.tmp");
-            if std::fs::write(&tmp, s).is_ok() {
-                let _ = std::fs::rename(&tmp, &path);
-            }
+        let _ = std::fs::create_dir_all(dir);
+        let Ok(s) = serde_json::to_string_pretty(self) else { return };
+        let tmp = path.with_extension("json.tmp");
+        // A fresh file (never through one that is already there), on the disk before it
+        // replaces the old one: a crash or power loss right after a save must not leave an
+        // empty settings file.
+        let _ = std::fs::remove_file(&tmp);
+        let written = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp).and_then(|mut f| {
+            f.write_all(s.as_bytes())?;
+            f.sync_all()
+        });
+        if written.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            return;
         }
+        // The last good file stays as a fallback.
+        if std::fs::read_to_string(&path).ok().is_some_and(|t| serde_json::from_str::<Config>(&t).is_ok()) {
+            let bak = path.with_extension("json.bak");
+            let _ = std::fs::remove_file(&bak);
+            let _ = std::fs::copy(&path, &bak);
+        }
+        let _ = std::fs::rename(&tmp, &path);
     }
 
     /// Switch between portable (next to the exe) and per-user storage.
@@ -503,6 +597,20 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::migrate_gpu_ids;
+
+    #[test]
+    fn one_bad_value_keeps_the_rest() {
+        // "En" is not a language value ("en"), and one template is broken: the rest must stay.
+        let text = r#"{"language": "En", "fahrenheit": true, "favorites": ["cpu/Temperature/package"],
+            "templates": [{"name": "Mine", "icon": "", "view": {}}, {"name": 5}], "run_as_admin": false}"#;
+        assert!(serde_json::from_str::<super::Config>(text).is_err());
+        let c = super::lenient(text).expect("lenient read");
+        assert!(c.fahrenheit && !c.run_as_admin);
+        assert_eq!(c.favorites, vec!["cpu/Temperature/package".to_string()]);
+        assert_eq!(c.templates.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["Mine"]);
+        assert_eq!(c.language, crate::i18n::Lang::En);
+        assert!(super::lenient("not json").is_none());
+    }
 
     #[test]
     fn gpu_ids_lose_the_luid() {
