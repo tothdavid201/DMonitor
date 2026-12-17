@@ -5,6 +5,9 @@ next release will contain.
 
 ## Unreleased
 
+**Fixed**
+- **Updating no longer gets stuck at "Restarting".** With *Keep running in the tray* on, the old version hid itself in the tray instead of quitting, so the new one could not take over until you quit DMonitor by hand. The old version now quits; and if an older one (0.1.8 or earlier) still hides, the new version closes it after 15 seconds and starts. The same fix applies to *Restart as administrator*, where the new copy now also waits for the old one to close.
+
 ## 0.1.8
 
 **New**

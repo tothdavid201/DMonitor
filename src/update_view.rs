@@ -80,7 +80,7 @@ impl DMonitorApp {
             State::Installed(r) => {
                 self.cfg.save();
                 if update::restart_into_new() {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    self.quit(ctx);
                 } else {
                     self.toast(tr!("DMonitor {} installed. Restart the app to use it.", r.version), None, false);
                 }

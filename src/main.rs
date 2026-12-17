@@ -157,8 +157,18 @@ fn main() -> eframe::Result {
     // comes before the elevated relaunch, so starting it again never asks UAC for nothing.
     // Developer test runs (DMONITOR_TEST_WINDOW) stay out of the way of a DMonitor in use.
     let testing = std::env::var_os("DMONITOR_TEST_WINDOW").is_some();
-    #[cfg_attr(not(windows), allow(unused_mut))] // only the Windows elevation path re-takes it
     let mut instance = if testing { None } else { instance::acquire() };
+    // After an update or a restart the old copy may still be on its way out: give it a moment
+    // instead of handing over to it.
+    if !testing && args.iter().any(|a| a == "--wait-pid") {
+        for _ in 0..50 {
+            if instance.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            instance = instance::acquire();
+        }
+    }
     if instance.is_none() && !testing {
         instance::signal_running();
         return Ok(());

@@ -350,11 +350,28 @@ pub fn finish_restart(args: &[String]) {
     if let Some(pid) = args.iter().position(|a| a == "--wait-pid").and_then(|i| args.get(i + 1)).and_then(|p| p.parse::<u32>().ok()) {
         #[cfg(windows)]
         {
-            use windows::Win32::Foundation::CloseHandle;
-            use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
+            use windows::Win32::Foundation::{CloseHandle, WAIT_TIMEOUT};
+            use windows::Win32::System::Threading::{
+                OpenProcess, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+                PROCESS_TERMINATE,
+            };
             unsafe {
-                if let Ok(h) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
-                    WaitForSingleObject(h, 15_000);
+                let full = OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+                if let Ok(h) = full.or_else(|_| OpenProcess(PROCESS_SYNCHRONIZE, false, pid)) {
+                    // Up to 0.1.8 an update (or restart) with "Keep running in the tray" on hid the
+                    // old copy in the tray instead of quitting it, so it never let go. Close it,
+                    // but only if it is a DMonitor: it has installed this version and saved its
+                    // settings already.
+                    if WaitForSingleObject(h, 15_000) == WAIT_TIMEOUT {
+                        let mut buf = [0u16; 1024];
+                        let mut len = buf.len() as u32;
+                        let named = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, windows::core::PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
+                        let path = std::path::PathBuf::from(String::from_utf16_lossy(&buf[..len as usize]));
+                        let ours = named && path.file_name().is_some_and(|n| n.to_string_lossy().to_lowercase().starts_with("dmonitor"));
+                        if ours && TerminateProcess(h, 0).is_ok() {
+                            WaitForSingleObject(h, 5_000);
+                        }
+                    }
                     let _ = CloseHandle(h);
                 }
             }

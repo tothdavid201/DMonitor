@@ -952,12 +952,16 @@ impl DMonitorApp {
                     self.cfg.tray.retain(|x| *x != id);
                     self.mark_dirty();
                 }
-                crate::tray::Action::Quit => {
-                    self.quitting = true;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                }
+                crate::tray::Action::Quit => self.quit(ctx),
             }
         }
+    }
+
+    /// Really exit: with "Keep running in the tray" a plain close only hides the window, which
+    /// left an updated or elevated copy waiting for this one to exit.
+    fn quit(&mut self, ctx: &egui::Context) {
+        self.quitting = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
     fn toggle_logging(&mut self) {
@@ -2772,7 +2776,7 @@ impl DMonitorApp {
             ui.label(if self.elevated { t("Running as administrator") } else { t("Not running as administrator") });
             if !self.elevated && ui.button(format!("{}  {}", ph::SHIELD, t("Restart as administrator"))).clicked() && platform::restart_elevated() {
                 self.cfg.save();
-                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                self.quit(ui.ctx());
             }
         });
         let before = self.cfg.run_as_admin;
@@ -2831,7 +2835,7 @@ impl DMonitorApp {
                     .on_hover_text(t("Restart DMonitor elevated. Not required on most systems, but some vendor interfaces only answer to admin processes."));
                 if r.clicked() && platform::restart_elevated() {
                     self.cfg.save();
-                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                    self.quit(ui.ctx());
                 }
             }
             #[cfg(windows)]
