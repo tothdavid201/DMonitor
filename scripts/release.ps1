@@ -8,12 +8,12 @@
   3. Commits "Release vX.Y.Z", tags it (the release notes go into the tag message)
      and pushes both to GitHub
   4. GitHub Actions (.github/workflows/release.yml) then builds the Windows exe on a
-     GitHub-hosted runner, has it signed by SignPath (once that is set up: approve the
-     signing request in SignPath), builds the Linux and macOS packages and creates the
-     GitHub release with all of them.
+     GitHub-hosted runner, builds the Linux and macOS packages and creates the GitHub
+     release with all of them. Releases are not code-signed (the signing step stays off
+     until a signing service is set up).
 
   Releases are built in CI, not on this PC, so only reviewed source from the repository
-  ends up in a release (this is also what SignPath requires for signing).
+  ends up in a release.
 
   Every DMonitor with "Check for updates automatically" on (the default) then offers
   the new version at its next start, or within a day if it keeps running.
@@ -95,6 +95,6 @@ if ($LASTEXITCODE -ne 0) { throw "git push failed" }
 
 # 4. The rest happens in GitHub Actions
 $repo = (gh repo view --json nameWithOwner --jq .nameWithOwner) 2>$null
-Write-Host "`n$tag pushed. GitHub Actions now builds, signs and publishes the release." -ForegroundColor Green
+Write-Host "`n$tag pushed. GitHub Actions now builds and publishes the release." -ForegroundColor Green
 if ($repo) { Write-Host "Follow it at https://github.com/$repo/actions/workflows/release.yml" }
-Write-Host "Once SignPath is set up, approve the signing request there, or the release waits (2 hours at most)."
+Write-Host "Afterwards set the website's checksum fallback (let HASH in docs/index.html) to the new DMonitor.exe."
