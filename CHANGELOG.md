@@ -5,6 +5,8 @@ next release will contain.
 
 ## Unreleased
 
+## 0.1.8
+
 **New**
 - **Switch the graph to another sensor of the same device:** under the big graph, one button per main value (temperature, load, power, clock, fan, voltage…) and a list of every sensor of the device. Clicking an overview card opens its device here, so you can go on to the GPU's load, power or clock from its card.
 - **The card shows your pick:** what you choose under the big graph becomes the small graph along the bottom of that device's overview card, and its value is written on the card in the graph's color (for example the GPU's clock), unless the tile or the ring already shows it. The choice stays after a restart. Picking the hottest temperature again returns the card to its default. The card's tooltip names what it graphs.
