@@ -155,9 +155,11 @@ fn main() -> eframe::Result {
 
     // One DMonitor at a time: a second start shows the running one's window and exits. This
     // comes before the elevated relaunch, so starting it again never asks UAC for nothing.
+    // Developer test runs (DMONITOR_TEST_WINDOW) stay out of the way of a DMonitor in use.
+    let testing = std::env::var_os("DMONITOR_TEST_WINDOW").is_some();
     #[cfg_attr(not(windows), allow(unused_mut))] // only the Windows elevation path re-takes it
-    let mut instance = instance::acquire();
-    if instance.is_none() {
+    let mut instance = if testing { None } else { instance::acquire() };
+    if instance.is_none() && !testing {
         instance::signal_running();
         return Ok(());
     }
@@ -169,6 +171,11 @@ fn main() -> eframe::Result {
         let mut pass: Vec<String> = args.iter().skip(1).cloned().collect();
         pass.push("--no-elevate".into()); // never loop
         drop(instance.take()); // let go, so the elevated copy becomes the instance
+        // We were just started by the user: pass the right to come to the front on to the
+        // elevated copy, which otherwise opens behind the window that was active.
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(u32::MAX); // ASFW_ANY
+        }
         if providers::win::restart_elevated_with(&pass) {
             return Ok(());
         }
@@ -197,7 +204,10 @@ fn main() -> eframe::Result {
         egui::IconData { rgba: logo::rgba(&pm), width: 256, height: 256 }
     };
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("DMonitor")
+        .with_title(match app::CHANNEL {
+            Some(c) => format!("DMonitor ({})", c),
+            None => "DMonitor".into(),
+        })
         .with_app_id("DMonitor")
         .with_inner_size([1040.0, 860.0])
         .with_min_inner_size([720.0, 420.0])

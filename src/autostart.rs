@@ -151,6 +151,14 @@ mod imp {
         }
         let _ = std::fs::remove_file(dir.join("DMonitor.exe"));
         let _ = std::fs::remove_file(dir.join(MARKER));
+        // A task definition left behind by a registration that was cut short (`register`
+        // writes it here) would keep the folder from being removed.
+        for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let n = e.file_name().to_string_lossy().to_lowercase();
+            if n.starts_with("dmonitor-autostart-") && n.ends_with(".xml") {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
         let _ = std::fs::remove_dir(&dir);
     }
 
@@ -216,13 +224,6 @@ mod imp {
         } else {
             Err(String::from_utf8_lossy(&o.stderr).trim().to_string())
         }
-    }
-
-    #[cfg(test)]
-    pub(super) fn query_delete(name: &str) -> (bool, bool) {
-        let q = schtasks(&["/Query", "/TN", name]).map(|o| o.status.success()).unwrap_or(false);
-        let d = schtasks(&["/Delete", "/TN", name, "/F"]).map(|o| o.status.success()).unwrap_or(false);
-        (q, d)
     }
 
     pub fn set(on: bool, elevated: bool) -> Result<(), String> {

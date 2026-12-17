@@ -315,7 +315,10 @@ pub const PAIRS: &[(&str, &str)] = &[
     // Overview cards
     ("Show overview cards above the table", "Összegző kártyák a táblázat fölött"),
     ("Drive", "Meghajtó"),
+    ("Show the computer name", "Gépnév megjelenítése"),
+    ("In the header, on snapshots and in copied text. Off by default: a computer's name often includes its owner's name, and snapshots are made to be shared.", "A fejlécben, a képeken és a másolt szövegben. Alapból kikapcsolva: a gép neve gyakran a tulajdonos nevét is tartalmazza, a képeket pedig megosztásra készítjük."),
     ("Click for the graph", "Kattints a grafikonért"),
+    ("Graph: {}", "Grafikon: {}"),
     ("{} GB used", "{} GB foglalt"),
     ("{} left", "{} van hátra"),
     ("Full in {}", "{} múlva tele"),

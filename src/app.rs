@@ -30,6 +30,8 @@ const FAV_KEY: &str = "__favorites";
 pub static SELFTEST_PANIC_AFTER: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
 /// Set by `--updated-from <version>` after a self-update.
 pub static UPDATED_FROM: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+/// "beta" in builds made with DMONITOR_CHANNEL=beta (shown in the title and About); None in releases.
+pub const CHANNEL: Option<&str> = option_env!("DMONITOR_CHANNEL");
 /// Started at sign-in with "Start minimized".
 pub static START_HIDDEN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
@@ -558,13 +560,14 @@ impl DMonitorApp {
         };
         let name_left = title.right() + 8.0;
         if rect.right() - 10.0 - name_left > 30.0 {
-            p.galley(pos2(name_left, rect.top() + 12.0), truncated(ui, hw.name.clone(), 10.5, TEXT_FAINT, rect.right() - 10.0 - name_left), TEXT_FAINT);
+            p.galley(pos2(name_left, rect.top() + 12.0), truncated(ui, hw.name.clone(), 10.5, TEXT_DIM, rect.right() - 10.0 - name_left), TEXT_DIM);
         }
 
         // Left: the temperature tile, or the ring where the device has no temperature.
         // Right: the ring, when the tile took the left.
-        let mid_y = rect.top() + 49.0;
-        let (r, w) = (19.0, 5.0);
+        // Ring and tile sit below the name row with room to spare (they nearly touched it).
+        let mid_y = rect.top() + 53.0;
+        let (r, w) = (17.0, 4.5);
         let mut left_end = x0;
         let mut ring_right = None;
         match (&tile, &ring_of) {
@@ -587,10 +590,43 @@ impl DMonitorApp {
             (None, None) => {}
         }
 
+        // The sensor picked under the big graph (else the temperature, or the load): graphed
+        // along the bottom, and its value written beside the tile when the tile and ring don't
+        // already show it.
+        let chosen = self.cfg.card_graph.get(&hw.id).and_then(|id| {
+            hw.groups.iter().flat_map(|g| &g.sensors).flat_map(|x| std::iter::once(x).chain(x.children.iter())).find(|x| &x.id == id)
+        });
+        let graphed = chosen.or(hottest).or(level);
+        let same = |a: Option<&Sensor>, b: &Sensor| a.is_some_and(|a| a.id == b.id);
+        let graph_color = graphed.map(|s| {
+            let v = s.value.unwrap_or(0.0);
+            if same(hottest, s) {
+                tile.as_ref().map(|t| t.0).unwrap_or(TEXT_DIM)
+            } else if same(level, s) {
+                ring_of.as_ref().map(|r| r.1).unwrap_or(TEXT_DIM)
+            } else if s.kind == SensorKind::Temperature {
+                if self.cfg.color_values { theme::temp_scale(v, self.cfg.warn_temp, self.cfg.hot_temp) } else { TILE_NEUTRAL }
+            } else if s.kind == SensorKind::Utilization && s.unit == Unit::Percent {
+                if self.cfg.color_values { theme::load_scale(v) } else { TILE_NEUTRAL }
+            } else {
+                kind_color(s.kind)
+            }
+        });
+        let picked = chosen.filter(|s| !same(hottest, s) && !same(level, s)).and_then(|s| {
+            let v = s.value?;
+            let color = graph_color.filter(|c| *c != TILE_NEUTRAL).unwrap_or(TEXT);
+            Some((s.unit.format_short(v, f), format!("{}  {}", kind_icon(s.kind), s.unit.format_short(v, f)), color))
+        });
+
         // The rest of the device summary beside them (what the tile and ring show left out).
         let shown: Vec<String> = [tile.as_ref().map(|t| t.1.clone()), ring_of.as_ref().map(|r| r.2.clone())].into_iter().flatten().collect();
         let digits = |s: &str| s.chars().filter(|c| c.is_ascii_digit()).collect::<String>();
-        let mut parts: Vec<String> = self.summary(hw).split("  ·  ").map(str::to_string).filter(|s| !s.is_empty() && !shown.iter().any(|x| digits(x) == digits(s))).collect();
+        let mut parts: Vec<String> = self
+            .summary(hw)
+            .split("  ·  ")
+            .map(str::to_string)
+            .filter(|s| !s.is_empty() && !shown.iter().any(|x| digits(x) == digits(s)) && picked.as_ref().is_none_or(|p| p.0 != *s))
+            .collect();
         let find = |key: &str| hw.groups.iter().flat_map(|g| &g.sensors).find(|s| s.id.ends_with(key)).and_then(|s| s.value);
         let hm = |min: f64| format!("{}:{:02}", (min / 60.0) as u64, (min % 60.0) as u64);
         match hw.kind {
@@ -603,26 +639,30 @@ impl DMonitorApp {
         }
         let text_x = left_end + 10.0;
         let text_w = ring_right.map(|x| x - 8.0).unwrap_or(rect.right() - 12.0) - text_x;
-        // Narrow between a tile and a ring: one item per line.
+        // Narrow between a tile and a ring: one item per line. The picked value comes first, on
+        // its own line, in its graph's color.
         let per_line = if ring_right.is_some() { 1 } else { 2 };
-        let lines: Vec<String> = parts.chunks(per_line).take(2).map(|c| c.join("  ·  ")).collect();
-        for (i, line) in lines.iter().enumerate() {
+        let mut lines: Vec<(String, Color32)> = picked.iter().map(|p| (p.1.clone(), p.2)).collect();
+        for c in parts.chunks(per_line) {
+            if lines.len() == 2 {
+                break;
+            }
+            lines.push((c.join("  ·  "), if lines.is_empty() { TEXT } else { TEXT_DIM }));
+        }
+        for (i, (line, color)) in lines.into_iter().enumerate() {
             if text_w > 20.0 {
-                let color = if i == 0 { TEXT } else { TEXT_DIM };
-                p.galley(pos2(text_x, mid_y - 15.0 + i as f32 * 16.0), truncated(ui, line.clone(), 12.0, color, text_w), color);
+                p.galley(pos2(text_x, mid_y - 15.0 + i as f32 * 16.0), truncated(ui, line, 12.0, color, text_w), color);
             }
         }
 
-        // Graph of the temperature (or the load) along the bottom.
-        let graphed = hottest.or(level);
-        if let Some(s) = graphed {
+        if let (Some(s), Some(color)) = (graphed, graph_color) {
             if s.stats.history.len() > 1 {
-                let color = tile.as_ref().map(|t| t.0).or(ring_of.as_ref().map(|r| r.1)).unwrap_or(TEXT_DIM);
                 let g = Rect::from_min_max(pos2(x0, rect.bottom() - 14.0), pos2(rect.right() - 12.0, rect.bottom() - 5.0));
                 sparkline(&p, g, &s.stats.history, color, s.unit, f);
             }
         }
-        let resp = resp.on_hover_text(format!("{}\n{}", hw.name, t("Click for the graph")));
+        let graph_line = graphed.map(|s| format!("\n{}", tr!("Graph: {}", s.name))).unwrap_or_default();
+        let resp = resp.on_hover_text(format!("{}{}\n{}", hw.name, graph_line, t("Click for the graph")));
         if resp.clicked() {
             return graphed.map(|s| s.id.clone());
         }
@@ -1018,7 +1058,7 @@ impl DMonitorApp {
         let shown = if self.is_modified() { tr!("{} (modified)", tname) } else { tname.clone() };
         let meta = SnapMeta {
             title: "DMonitor".into(),
-            subtitle: format!("{}   ·   {}   ·   {}", self.computer, snap.time.format("%Y-%m-%d  %H:%M:%S"), shown),
+            subtitle: [self.computer_label().map(str::to_string), Some(snap.time.format("%Y-%m-%d  %H:%M:%S").to_string()), Some(shown)].into_iter().flatten().collect::<Vec<_>>().join("   ·   "),
             columns: self.cfg.view.columns.clone(),
         };
         let dir = self.cfg.snapshot_dir();
@@ -1052,7 +1092,8 @@ impl DMonitorApp {
     fn copy_as_text(&mut self, ctx: &egui::Context) {
         let snap = self.snap.clone();
         let rows = self.build_rows(&snap);
-        let mut out = format!("DMonitor  —  {}  —  {}\n", self.computer, snap.time.format("%Y-%m-%d %H:%M:%S"));
+        let name = self.computer_label().map(|n| format!("{}  —  ", n)).unwrap_or_default();
+        let mut out = format!("DMonitor  —  {}{}\n", name, snap.time.format("%Y-%m-%d %H:%M:%S"));
         let cols: Vec<ColumnId> = self.cfg.view.columns.visible().map(|c| c.id).filter(|c| *c != ColumnId::Graph).collect();
         out.push_str(t("Sensor"));
         for c in &cols {
@@ -1156,8 +1197,17 @@ impl DMonitorApp {
             }
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
-                ui.label(RichText::new("DMonitor").font(font_sb(17.0)).color(TEXT));
-                ui.label(RichText::new(&self.computer).size(11.5).color(TEXT_FAINT));
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("DMonitor").font(font_sb(17.0)).color(TEXT));
+                    if let Some(c) = CHANNEL {
+                        egui::Frame::NONE.fill(WARN).corner_radius(CornerRadius::same(5)).inner_margin(Margin::symmetric(6, 1)).show(ui, |ui| {
+                            ui.label(RichText::new(c.to_uppercase()).font(font_sb(10.5)).color(BG));
+                        });
+                    }
+                });
+                if let Some(name) = self.computer_label() {
+                    ui.label(RichText::new(name).size(11.5).color(TEXT_FAINT));
+                }
             });
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -2128,29 +2178,103 @@ impl DMonitorApp {
         let Some((hw, s)) = snap.find(&id) else { return };
         let f = self.cfg.fahrenheit;
         let c = kind_color(s.kind);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(kind_icon(s.kind)).size(18.0).color(c));
-            ui.label(RichText::new(&s.name).font(font_sb(15.0)).color(TEXT));
-            ui.label(RichText::new(format!("·  {}", hw.name)).size(12.5).color(TEXT_DIM));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if icon_button(ui, ph::X, t("Close  (Esc)"), false).clicked() {
-                    self.selected = None;
-                }
-                let fav = self.cfg.favorites.iter().any(|x| *x == s.id);
-                if icon_button(ui, ph::STAR, if fav { t("Unpin from Favorites") } else { t("Pin to Favorites") }, fav).clicked() {
-                    let ctx = ui.ctx().clone();
-                    self.apply(Action::ToggleFavorite(s.id.clone()), &ctx);
-                }
-                ui.add_space(10.0);
-                for (label, v) in [("AVG", s.stats.avg), ("MAX", s.stats.max), ("MIN", s.stats.min), ("NOW", s.value)].iter() {
-                    stat_chip(ui, t(label), &self.fmt(s, *v), if *label == "NOW" { c } else { TEXT });
-                }
+        // Right to left: close, favorite and the four values take their own width first; the
+        // names get what is left and are cut short rather than run under the values. One row
+        // high (a bare with_layout took the whole panel and pushed the graph out).
+        ui.allocate_ui_with_layout(vec2(ui.available_width(), 32.0), Layout::right_to_left(Align::Center), |ui| {
+            if icon_button(ui, ph::X, t("Close  (Esc)"), false).clicked() {
+                self.selected = None;
+            }
+            let fav = self.cfg.favorites.iter().any(|x| *x == s.id);
+            if icon_button(ui, ph::STAR, if fav { t("Unpin from Favorites") } else { t("Pin to Favorites") }, fav).clicked() {
+                let ctx = ui.ctx().clone();
+                self.apply(Action::ToggleFavorite(s.id.clone()), &ctx);
+            }
+            ui.add_space(10.0);
+            for (label, v) in [("AVG", s.stats.avg), ("MAX", s.stats.max), ("MIN", s.stats.min), ("NOW", s.value)].iter() {
+                stat_chip(ui, t(label), &self.fmt(s, *v), if *label == "NOW" { c } else { TEXT });
+            }
+            ui.add_space(8.0);
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.label(RichText::new(kind_icon(s.kind)).size(18.0).color(c));
+                ui.add(egui::Label::new(RichText::new(&s.name).font(font_sb(15.0)).color(TEXT)).truncate());
+                ui.add(egui::Label::new(RichText::new(format!("·  {}", hw.name)).size(12.5).color(TEXT_DIM)).truncate());
             });
         });
+        ui.add_space(4.0);
+        // What else this device measures: one chip per kind (its main sensor), and every sensor
+        // in a list, so the graph can be switched without going back to the table.
+        let mut pick = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            // The values worth switching to, most telling first; counters and limit flags stay
+            // in the list below.
+            let rank = |k: SensorKind| match k {
+                SensorKind::Temperature => 0,
+                SensorKind::Utilization => 1,
+                SensorKind::Power => 2,
+                SensorKind::Clock => 3,
+                SensorKind::Fan => 4,
+                SensorKind::Voltage => 5,
+                SensorKind::Data => 6,
+                SensorKind::Throughput => 7,
+                _ => 99,
+            };
+            let mut groups: Vec<&SensorGroup> = hw.groups.iter().filter(|g| rank(g.kind) < 99).collect();
+            groups.sort_by_key(|g| rank(g.kind));
+            for g in groups {
+                let main = if g.kind == SensorKind::Temperature {
+                    g.sensors.iter().filter(|x| x.value.is_some()).max_by(|a, b| a.value.partial_cmp(&b.value).unwrap_or(std::cmp::Ordering::Equal))
+                } else {
+                    g.sensors.iter().find(|x| x.value.is_some() && (g.kind != SensorKind::Utilization || x.unit == Unit::Percent))
+                };
+                let Some(m) = main else { continue };
+                let on = m.id == s.id;
+                let kc = kind_color(g.kind);
+                let text = RichText::new(format!("{}  {}  {}", kind_icon(g.kind), m.name, self.fmt(m, m.value))).size(12.0).color(if on { TEXT } else { TEXT_DIM });
+                let b = egui::Button::new(text).fill(if on { kc.linear_multiply(0.22) } else { SURFACE }).stroke(Stroke::new(1.0, if on { kc } else { BORDER })).corner_radius(CornerRadius::same(12));
+                if ui.add(b).on_hover_text(g.kind.label()).clicked() {
+                    pick = Some(m.id.clone());
+                }
+            }
+            egui::ComboBox::from_id_salt("detail-pick")
+                .selected_text(RichText::new(format!("{}  {}", ph::LIST, t("All sensors"))).size(12.0))
+                .height(360.0)
+                .show_ui(ui, |ui| {
+                    for g in &hw.groups {
+                        ui.label(RichText::new(g.kind.label()).size(11.0).color(kind_color(g.kind)));
+                        for x in g.sensors.iter().flat_map(|x| std::iter::once(x).chain(x.children.iter())) {
+                            if ui.selectable_label(x.id == s.id, format!("{}   {}", x.name, self.fmt(x, x.value))).clicked() {
+                                pick = Some(x.id.clone());
+                            }
+                        }
+                    }
+                });
+        });
+        if let Some(id) = pick {
+            self.pick_graph(hw, id);
+        }
         ui.add_space(4.0);
         let rect = ui.available_rect_before_wrap();
         let (rect, resp) = ui.allocate_exact_size(vec2(rect.width(), rect.height().max(60.0)), Sense::hover());
         big_chart(ui, rect, &s.stats.history, c, s.unit, f, resp.hover_pos(), self.cfg.refresh_ms);
+    }
+
+    /// A sensor picked under the big graph: shown there, and on this device's overview card
+    /// from now on. Picking the card's own default (the hottest temperature) clears the choice,
+    /// so the card follows the hottest sensor again.
+    fn pick_graph(&mut self, hw: &Hardware, id: String) {
+        if matches!(hw.kind, HardwareKind::Cpu | HardwareKind::Gpu | HardwareKind::Memory | HardwareKind::Storage | HardwareKind::Battery) {
+            let temps = hw.groups.iter().filter(|g| g.kind == SensorKind::Temperature).flat_map(|g| &g.sensors);
+            let hottest = temps.filter(|x| x.value.is_some()).max_by(|a, b| a.value.partial_cmp(&b.value).unwrap_or(std::cmp::Ordering::Equal));
+            if hottest.is_some_and(|x| x.id == id) {
+                self.cfg.card_graph.remove(&hw.id);
+            } else {
+                self.cfg.card_graph.insert(hw.id.clone(), id.clone());
+            }
+            self.mark_dirty();
+        }
+        self.selected = Some(id);
     }
 
     // ------------------------------------------------------- dialogs ----
@@ -2428,7 +2552,7 @@ impl DMonitorApp {
                 ui.add(egui::Image::new(t).fit_to_exact_size(vec2(40.0, 40.0)));
             }
             ui.vertical(|ui| {
-                ui.label(RichText::new(format!("DMonitor {}", env!("CARGO_PKG_VERSION"))).font(font_sb(14.0)));
+                ui.label(RichText::new(format!("DMonitor {}{}", env!("CARGO_PKG_VERSION"), CHANNEL.map(|c| format!(" ({})", c)).unwrap_or_default())).font(font_sb(14.0)));
                 ui.label(RichText::new(t("Hardware sensors for Windows, macOS and Linux, written in Rust.")).size(12.0).color(TEXT_DIM));
             });
         });
@@ -2463,6 +2587,12 @@ impl DMonitorApp {
         }
     }
 
+    /// This PC's name where DMonitor may show it (header, snapshots, copied text), or nothing
+    /// while "Show the computer name" is off.
+    fn computer_label(&self) -> Option<&str> {
+        self.cfg.show_computer_name.then_some(self.computer.as_str())
+    }
+
     /// What DMonitor does with data, in plain words (the full text is the privacy policy).
     fn privacy_ui(&mut self, ui: &mut Ui) {
         section(ui, t("Privacy"));
@@ -2477,6 +2607,12 @@ impl DMonitorApp {
                 ui.add(egui::Label::new(RichText::new(line).size(12.5)).wrap());
             });
         }
+        ui.add_space(4.0);
+        if ui.checkbox(&mut self.cfg.show_computer_name, t("Show the computer name")).changed() {
+            self.mark_dirty();
+        }
+        ui.label(RichText::new(t("In the header, on snapshots and in copied text. Off by default: a computer's name often includes its owner's name, and snapshots are made to be shared.")).size(11.0).color(TEXT_FAINT));
+        ui.add_space(4.0);
         if ui.button(format!("{}  {}", ph::ARROW_SQUARE_OUT, t("Privacy policy"))).clicked() {
             platform::open_path(std::path::Path::new("https://github.com/tothdavid201/DMonitor/blob/main/CODE_SIGNING_POLICY.md#privacy-policy"));
         }
@@ -2811,8 +2947,31 @@ impl eframe::App for DMonitorApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.frames += 1;
+        // Developer test runs: DMONITOR_TEST_SELECT=<part of a sensor id> picks it as if from
+        // the chips under the graph (so its card graphs it too).
+        if self.selected.is_none() && self.frames < 600 && std::env::var_os("DMONITOR_TEST_WINDOW").is_some() {
+            if let Ok(want) = std::env::var("DMONITOR_TEST_SELECT") {
+                let snap = self.snap.clone();
+                let found = snap.hardware.iter().find_map(|h| {
+                    // Parts joined by '&' must all be in the id ("gpu/10de&total").
+                    h.groups.iter().flat_map(|g| &g.sensors).find(|x| want.split('&').all(|p| x.id.contains(p)) && x.stats.history.len() > 1).map(|x| (h, x.id.clone()))
+                });
+                if let Some((h, id)) = found {
+                    self.pick_graph(h, id);
+                }
+            }
+        }
         if self.start_pending {
             ctx.request_repaint(); // the minimized start acts on the next frame
+        }
+        // Opened by the user: always in front, never behind the window that was active. eframe
+        // shows the window after the first frame, so this comes on the second.
+        if self.frames < 3 && !START_HIDDEN.get().copied().unwrap_or(false) && std::env::var_os("DMONITOR_TEST_WINDOW").is_none() {
+            if self.frames == 2 {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            } else {
+                ctx.request_repaint();
+            }
         }
         self.snap = self.monitor.snapshot();
         self.crash_poll();
@@ -2974,17 +3133,18 @@ fn section(ui: &mut Ui, title: &str) {
     ui.add_space(2.0);
 }
 
+/// "NOW 63.3 °C": exactly as wide as its text (a nested layout here took all the free width and
+/// ran over the sensor's name).
 fn stat_chip(ui: &mut Ui, label: &str, value: &str, color: Color32) {
-    Frame::NONE
-        .fill(Color32::from_rgb(0x18, 0x1F, 0x2C))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::symmetric(10, 4))
-        .show(ui, |ui| {
-            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                ui.label(RichText::new(label).font(font_sb(10.5)).color(TEXT_FAINT));
-                ui.label(RichText::new(value).font(font_sb(13.5)).color(color));
-            });
-        });
+    let lg = ui.painter().layout_no_wrap(label.to_string(), font_sb(10.5), TEXT_FAINT);
+    let vg = ui.painter().layout_no_wrap(value.to_string(), font_sb(13.5), color);
+    let size = vec2(10.0 + lg.size().x + 7.0 + vg.size().x + 10.0, 26.0);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(8), Color32::from_rgb(0x18, 0x1F, 0x2C));
+    let lx = rect.left() + 10.0;
+    p.galley(pos2(lx, rect.center().y - lg.size().y / 2.0), lg.clone(), TEXT_FAINT);
+    p.galley(pos2(lx + lg.size().x + 7.0, rect.center().y - vg.size().y / 2.0), vg, color);
 }
 
 fn sparkline(p: &egui::Painter, rect: Rect, data: &[f32], color: Color32, unit: Unit, f: bool) {
@@ -3052,7 +3212,9 @@ fn big_chart(ui: &Ui, rect: Rect, data: &[f32], color: Color32, unit: Unit, f: b
         let y = plot.bottom() - t * plot.height();
         p.hline(plot.x_range(), y, Stroke::new(1.0, Color32::from_rgb(0x1C, 0x24, 0x33)));
         let v = lo + (hi - lo) * t as f64;
-        p.text(pos2(plot.left() - 8.0, y), Align2::RIGHT_CENTER, unit.format_short(unit_back(v, unit, f), f), font(11.0), TEXT_FAINT);
+        // A range narrower than 4 units would repeat the same whole number: show a decimal then.
+        let label = if (hi - lo) / 4.0 < 1.0 { unit.format(unit_back(v, unit, f), f) } else { unit.format_short(unit_back(v, unit, f), f) };
+        p.text(pos2(plot.left() - 8.0, y), Align2::RIGHT_CENTER, label, font(11.0), TEXT_FAINT);
     }
     let n = disp.len();
     let step = plot.width() / (n - 1) as f32;

@@ -13,6 +13,9 @@ struct Adapter {
     name: String,
     vendor: u32,
     device: u32,
+    /// Which one of this model (0 for the first): part of the id, which has to stay the same
+    /// across restarts for pins, favorites and hidden devices. The LUID changes at every boot.
+    slot: usize,
     luid: String, // "LUID_0X00000000_0X00011747" (upper-case, PDH style)
     dedicated_total: u64,
     nvml_index: Option<u32>,
@@ -62,10 +65,12 @@ fn list_adapters() -> Vec<Adapter> {
         if out.iter().any(|a: &Adapter| a.luid == luid) {
             continue;
         }
+        let slot = out.iter().filter(|a| a.vendor == desc.VendorId && a.device == desc.DeviceId).count();
         out.push(Adapter {
             name,
             vendor: desc.VendorId,
             device: desc.DeviceId,
+            slot,
             luid,
             dedicated_total: desc.DedicatedVideoMemory as u64,
             nvml_index: None,
@@ -201,7 +206,7 @@ impl Provider for GpuProvider {
         }
 
         for a in &self.adapters {
-            let mut hw = Hardware::new(format!("gpu/{:04x}:{:04x}/{}", a.vendor, a.device, a.luid), a.name.clone(), HardwareKind::Gpu);
+            let mut hw = Hardware::new(format!("gpu/{:04x}:{:04x}/{}", a.vendor, a.device, a.slot), a.name.clone(), HardwareKind::Gpu);
             hw.tooltip = Some(format!("Vendor 0x{:04X}  ·  Device 0x{:04X}", a.vendor, a.device));
             let (nv_util, nv_mem) = match a.nvml_index {
                 Some(i) => self.add_nvml(&mut hw, i, a.nv_bus),

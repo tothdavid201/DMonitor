@@ -321,6 +321,12 @@ pub struct Config {
     pub privacy_seen: bool,
     /// Overview cards (CPU, GPU, memory, drive, battery) above the table.
     pub show_overview: bool,
+    /// The sensor graphed on an overview card (hardware id → sensor id), as picked under the
+    /// big graph. A device not listed graphs its hottest temperature (or its load).
+    pub card_graph: BTreeMap<String, String>,
+    /// Show this PC's name in the header, on snapshots and in copied text. Off by default:
+    /// computer names often carry the owner's name, and snapshots are made to be shared.
+    pub show_computer_name: bool,
 }
 
 impl Default for Config {
@@ -358,6 +364,8 @@ impl Default for Config {
             start_minimized: true,
             privacy_seen: false,
             show_overview: true,
+            card_graph: BTreeMap::new(),
+            show_computer_name: false,
         }
     }
 }
@@ -396,6 +404,33 @@ fn user_dir(sub: &str) -> PathBuf {
     home().join(sub).join("DMonitor")
 }
 
+/// Windows GPU ids carried the adapter's LUID up to 0.1.7 ("gpu/10de:249d/LUID_0X…_0X…"),
+/// which changes at every restart, so GPU pins, favorites and hidden GPUs were lost. They are
+/// numbered per model now ("gpu/10de:249d/0"); saved ids move to the first of their model.
+fn migrate_gpu_ids(text: &str) -> std::borrow::Cow<'_, str> {
+    const TAG: &str = "/LUID_0X";
+    if !text.contains(TAG) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let hex = |b: &[u8]| b.iter().all(u8::is_ascii_hexdigit);
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find(TAG) {
+        out.push_str(&rest[..i]);
+        // "LUID_0X" + 8 hex + "_0X" + 8 hex
+        let b = rest[i + 1..].as_bytes();
+        if b.len() >= 26 && hex(&b[7..15]) && &b[15..18] == b"_0X" && hex(&b[18..26]) {
+            out.push_str("/0");
+            rest = &rest[i + 27..];
+        } else {
+            out.push_str(TAG);
+            rest = &rest[i + TAG.len()..];
+        }
+    }
+    out.push_str(rest);
+    std::borrow::Cow::Owned(out)
+}
+
 impl Config {
     pub fn path() -> PathBuf {
         match portable_path().filter(|p| p.exists()) {
@@ -407,7 +442,7 @@ impl Config {
     pub fn load() -> Self {
         let mut cfg: Config = std::fs::read_to_string(Self::path())
             .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
+            .and_then(|s| serde_json::from_str(&migrate_gpu_ids(&s)).ok())
             .unwrap_or_default();
         if cfg.templates.is_empty() {
             cfg.templates = default_templates();
@@ -459,5 +494,19 @@ impl Config {
 
     pub fn log_dir(&self) -> PathBuf {
         self.log_dir.clone().unwrap_or_else(|| user_dir("Documents").join("Logs"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::migrate_gpu_ids;
+
+    #[test]
+    fn gpu_ids_lose_the_luid() {
+        let old = r#"{"tray":["gpu/10de:249d/LUID_0X00000000_0X0001A2B3/Temperature/core"],"hidden_hw":["gpu/8086:9a60/LUID_0X00000000_0X00011747"]}"#;
+        assert_eq!(migrate_gpu_ids(old), r#"{"tray":["gpu/10de:249d/0/Temperature/core"],"hidden_hw":["gpu/8086:9a60/0"]}"#);
+        // Nothing else is touched.
+        assert!(matches!(migrate_gpu_ids(r#"{"tray":["cpu/Temperature/package"]}"#), std::borrow::Cow::Borrowed(_)));
+        assert_eq!(migrate_gpu_ids("a/LUID_0Xshort"), "a/LUID_0Xshort");
     }
 }

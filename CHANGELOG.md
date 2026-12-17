@@ -5,6 +5,24 @@ next release will contain.
 
 ## Unreleased
 
+**New**
+- **Switch the graph to another sensor of the same device:** under the big graph, one button per main value (temperature, load, power, clock, fan, voltage…) and a list of every sensor of the device. Clicking an overview card opens its device here, so you can go on to the GPU's load, power or clock from its card.
+- **The card shows your pick:** what you choose under the big graph becomes the small graph along the bottom of that device's overview card, and its value is written on the card in the graph's color (for example the GPU's clock), unless the tile or the ring already shows it. The choice stays after a restart. Picking the hottest temperature again returns the card to its default. The card's tooltip names what it graphs.
+
+**Privacy**
+- **The computer's name is hidden by default:** it no longer shows in the header, on snapshots or in copied text, as a computer's name often includes its owner's name and snapshots are made to be shared. Settings → Privacy → *Show the computer name* brings it back.
+
+**Security**
+- Windows, "Start DMonitor when I sign in" as administrator: the startup task's definition is no longer written to the Temp folder, where another program could swap it before it was registered and get a task that runs its own command as administrator at every sign-in. It is now written in DMonitor's Program Files folder, which only administrators can change, and turning the option off also clears a definition a cut-short registration left there. (Contributed by PowerGame2002.)
+- The updater no longer installs a release that has no published SHA-256 checksum; it asks you to download it from the releases page instead. Every DMonitor release has one, so updates work as before. (Contributed by PowerGame2002.)
+
+**Fixed**
+- The graph's header: the NOW / MIN / MAX / AVG values no longer cover the sensor's name, and all four show.
+- Graph axis: a narrow range (such as 61–64 °C) no longer repeats the same whole number; it shows one decimal.
+- DMonitor comes to the front when you start it, also after the administrator (UAC) prompt, instead of opening behind the active window.
+- Overview cards: the ring and the temperature tile no longer crowd the device's name.
+- Windows: GPU sensors pinned to the tray, favorites, hidden GPUs and other GPU settings are no longer lost when the computer restarts. (A GPU's id included a number Windows changes at every boot.) Settings saved by earlier versions are carried over.
+
 ## 0.1.7
 
 **New**
