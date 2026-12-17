@@ -238,11 +238,9 @@ impl Provider for CpuProvider {
             let now = Instant::now();
             if let Some((prev, t)) = r.last {
                 let dt = now.duration_since(t).as_secs_f64();
-                let de = if e >= prev { e - prev } else { e + r.max_range.saturating_sub(prev) };
-                if dt > 0.05 {
-                    hw.add(SensorKind::Power, &r.key, r.name.clone(), Unit::Watt, Some(de as f64 / 1e6 / dt));
-                }
+                hw.add(SensorKind::Power, &r.key, r.name.clone(), Unit::Watt, procfs::rapl_watts(prev, e, r.max_range, dt));
             }
+            // A dropped step still moves the baseline, so the next tick reads normally.
             r.last = Some((e, now));
         }
         for &(key, name, w) in &self.limits {
