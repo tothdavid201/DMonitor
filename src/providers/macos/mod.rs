@@ -5,8 +5,8 @@
 //! * the battery provider shared with the other platforms.
 //!
 //! Not available on macOS: CPU package power on Apple silicon and per-core voltages (Apple
-//! exposes them only to `powermetrics`, which needs root), drive health (SMART) and per-core
-//! temperatures on Intel Macs.
+//! exposes them only to `powermetrics`, which needs root) and drive health (SMART). Intel
+//! Macs also give per-core temperatures and named fans through the SMC (`smc.rs`).
 
 mod smc;
 
@@ -75,6 +75,40 @@ fn key_of(label: &str) -> String {
     label.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_ascii_lowercase()
 }
 
+/// Sensors that share a label (two "Battery" sensors) get a number each, so their keys and
+/// names stay apart.
+fn numbered(list: &mut [(String, f64)]) {
+    let labels: Vec<String> = list.iter().map(|x| x.0.clone()).collect();
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    for (label, _) in list.iter_mut() {
+        if labels.iter().filter(|l| **l == *label).count() > 1 {
+            let n = seen.entry(label.clone()).or_insert(0);
+            *n += 1;
+            *label = format!("{} #{}", label, n);
+        }
+    }
+}
+
+/// The ports' names macOS shows ("Wi-Fi", "Thunderbolt 1") by device ("en0", "en1").
+fn port_names() -> HashMap<String, String> {
+    let out = std::process::Command::new("/usr/sbin/networksetup").arg("-listallhardwareports").output();
+    let text = out.map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
+    parse_ports(&text)
+}
+
+fn parse_ports(text: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let mut port: Option<String> = None;
+    for line in text.lines() {
+        if let Some(p) = line.strip_prefix("Hardware Port: ") {
+            port = Some(p.trim().to_string());
+        } else if let (Some(d), Some(p)) = (line.strip_prefix("Device: "), port.take()) {
+            map.insert(d.trim().to_string(), p);
+        }
+    }
+    map
+}
+
 fn max_of(v: &[(String, f64)]) -> Option<f64> {
     v.iter().map(|x| x.1).fold(None, |a: Option<f64>, b| Some(a.map_or(b, |a| a.max(b))))
 }
@@ -124,6 +158,8 @@ pub struct MacProvider {
     gpus: Option<Gpus>,
     cpu_name: String,
     totals: HashMap<String, (f64, f64)>,
+    /// "Wi-Fi" for "en0" and so on (read once).
+    ports: HashMap<String, String>,
     last: Instant,
     ticks: u64,
 }
@@ -144,6 +180,7 @@ impl MacProvider {
             gpus: Gpus::new_with_refreshed_list().ok(),
             cpu_name,
             totals: HashMap::new(),
+            ports: port_names(),
             last: Instant::now(),
             ticks: 0,
         }
@@ -166,6 +203,7 @@ impl Provider for MacProvider {
             }
             for v in temps.values_mut() {
                 v.sort_by_key(|x| super::natural_key(&x.0));
+                numbered(v);
             }
         }
         let take = |t: &mut HashMap<u8, Vec<(String, f64)>>, k: TempTarget| t.remove(&(k as u8)).unwrap_or_default();
@@ -294,11 +332,18 @@ impl Provider for MacProvider {
                 let t = self.totals.entry(name.clone()).or_insert((0.0, 0.0));
                 t.0 += down * dt;
                 t.1 += up * dt;
-                // en* are the Wi-Fi / Ethernet ports; tunnels, bridges and AWDL only once they carried traffic.
-                if !name.starts_with("en") && t.0 + t.1 < 1.0 {
+                // en* are the Wi-Fi / Ethernet ports; Thunderbolt ports, tunnels, bridges and AWDL
+                // only once they carried traffic.
+                let port = self.ports.get(&name);
+                let idle_port = !name.starts_with("en") || port.is_some_and(|p| p.starts_with("Thunderbolt"));
+                if idle_port && t.0 + t.1 < 1.0 {
                     continue;
                 }
-                let mut hw = Hardware::new(format!("net/{}", name), name.clone(), HardwareKind::Network);
+                let title = match port {
+                    Some(p) => format!("{} ({})", p, name),
+                    None => name.clone(),
+                };
+                let mut hw = Hardware::new(format!("net/{}", name), title, HardwareKind::Network);
                 hw.add(SensorKind::Throughput, "down", "Download Speed", Unit::Mbps, Some(down * 8.0 / 1e6));
                 hw.add(SensorKind::Throughput, "up", "Upload Speed", Unit::Mbps, Some(up * 8.0 / 1e6));
                 hw.add(SensorKind::Data, "down_total", "Downloaded (session)", Unit::MegaByte, Some(t.0 / 1e6));
@@ -308,7 +353,11 @@ impl Provider for MacProvider {
         }
 
         // ---- Battery and the rest ----
-        let bat = take(&mut temps, TempTarget::Battery);
+        let mut bat = take(&mut temps, TempTarget::Battery);
+        // The battery provider's gauge reading is "Battery" too: this one is the SMC's.
+        for (label, _) in bat.iter_mut().filter(|(l, _)| l == "Battery") {
+            *label = "Battery (SMC)".to_string();
+        }
         if !bat.is_empty() {
             // Same id as the battery provider, so these merge into the battery.
             let mut hw = Hardware::new("battery0", "", HardwareKind::Battery);
@@ -352,5 +401,22 @@ mod tests {
         if let Some(total) = total {
             assert!(used > 0 && used <= total, "{used} of {total}");
         }
+    }
+
+    #[test]
+    fn shared_labels_get_numbers() {
+        let mut v = vec![("Battery".to_string(), 38.3), ("Battery".to_string(), 31.1), ("Gas Gauge".to_string(), 30.0)];
+        super::numbered(&mut v);
+        let labels: Vec<&str> = v.iter().map(|x| x.0.as_str()).collect();
+        assert_eq!(labels, ["Battery #1", "Battery #2", "Gas Gauge"]);
+    }
+
+    #[test]
+    fn ports_are_named_by_device() {
+        let text = "\nHardware Port: Thunderbolt Bridge\nDevice: bridge0\n\nHardware Port: Wi-Fi\nDevice: en0\n\nHardware Port: Thunderbolt 1\nDevice: en1\n";
+        let m = super::parse_ports(text);
+        assert_eq!(m.get("en0").map(String::as_str), Some("Wi-Fi"));
+        assert_eq!(m.get("en1").map(String::as_str), Some("Thunderbolt 1"));
+        assert_eq!(m.get("bridge0").map(String::as_str), Some("Thunderbolt Bridge"));
     }
 }

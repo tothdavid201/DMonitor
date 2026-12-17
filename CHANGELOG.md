@@ -8,10 +8,15 @@ next release will contain.
 **New**
 - **The first start follows the system language:** Hungarian on a Hungarian Windows, macOS or Linux, English otherwise. A language picked in Settings → Language stays as it is.
 - **CPU package power on Intel Macs** (SMC `PCPC`), under the CPU.
+- **Per-core temperatures on Intel Macs** (SMC `TC<n>C`): *Cores (Max)* with each core under it.
+- **Fans by name on Macs** ("Left side", "Right side" from the SMC) and how fast each runs against its maximum, in %.
+- **Network ports by name on macOS:** "Wi-Fi (en0)" instead of "en0"; Thunderbolt ports show only once they carry traffic.
 
 **Fixed**
 - **Updating no longer gets stuck at "Restarting".** With *Keep running in the tray* on, the old version hid itself in the tray instead of quitting, so the new one could not take over until you quit DMonitor by hand. The old version now quits; and if an older one (0.1.8 or earlier) still hides, the new version closes it after 15 seconds and starts. The same fix applies to *Restart as administrator*, where the new copy now also waits for the old one to close.
+- **Memory in use on macOS** is now counted as Activity Monitor counts it (app memory, wired and compressed). It showed far too little before: 28 % on a Mac that Activity Monitor showed at 68 %. (Contributed by PowerGame2002.)
 - **Total system power was missing on Intel Macs:** their SMC reports `PSTR` as a signed fixed-point value (`sp87`), which was not decoded.
+- **Two "Battery" temperatures on Macs:** the SMC's is now *Battery (SMC)*, and sensors that share a label get a number.
 
 ## 0.1.8
 

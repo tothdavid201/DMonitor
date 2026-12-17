@@ -1,5 +1,6 @@
-//! Apple System Management Controller, read-only: fan speeds (`FNum`, `F<n>Ac`), the
-//! total system power (`PSTR`) and, on Intel Macs, the CPU package power (`PCPC`).
+//! Apple System Management Controller, read-only: fan speeds (`FNum`, `F<n>Ac`, with their
+//! names `F<n>ID` and maximum `F<n>Mx`), the total system power (`PSTR`) and, on Intel
+//! Macs, the CPU package power (`PCPC`) and per-core temperatures (`TC<n>C`).
 //! Works on Intel and Apple silicon Macs without root.
 //! The key-data layout is the one IOKit's AppleSMC user client has used since 10.5.
 
@@ -166,8 +167,25 @@ fn decode(ty: u32, b: &[u8]) -> Option<f64> {
 pub struct SmcProvider {
     smc: Option<Smc>,
     fans: usize,
+    /// Each fan's name from `F<n>ID` ("Left side"), if the SMC has one.
+    fan_names: Vec<Option<String>>,
     has_power: bool,
     has_cpu_power: bool,
+    /// The per-core temperature keys this Mac has (`TC1C`...), in order.
+    core_keys: Vec<String>,
+}
+
+/// A fan's name in its `F<n>ID` key (type `{fds`): 4 bytes of type and zone, then the
+/// name, space padded ("Left side   ").
+fn fan_name(raw: &[u8]) -> Option<String> {
+    let name: String = raw.get(4..)?.iter().take_while(|&&b| b != 0).map(|&b| b as char).collect();
+    let name = name.trim();
+    (!name.is_empty() && name.chars().all(|c| c.is_ascii_graphic() || c == ' ')).then(|| name.to_string())
+}
+
+/// A plausible temperature in °C.
+fn celsius(v: Option<f64>) -> Option<f64> {
+    v.filter(|t| *t > 0.0 && *t < 130.0)
 }
 
 /// A plausible power reading in watts.
@@ -181,20 +199,35 @@ impl SmcProvider {
         let fans = smc.as_ref().and_then(|s| s.read_f64("FNum")).map(|n| n as usize).unwrap_or(0).min(8);
         let has_power = watts(smc.as_ref().and_then(|s| s.read_f64("PSTR"))).is_some_and(|w| w > 0.0);
         let has_cpu_power = watts(smc.as_ref().and_then(|s| s.read_f64("PCPC"))).is_some_and(|w| w > 0.0);
-        Self { smc, fans, has_power, has_cpu_power }
+        let fan_names = (0..fans).map(|i| smc.as_ref().and_then(|s| s.read(&format!("F{}ID", i))).and_then(|(_, b)| fan_name(&b))).collect();
+        let core_keys = match smc.as_ref() {
+            Some(s) => (0..16).map(|i| format!("TC{}C", i)).filter(|k| celsius(s.read_f64(k)).is_some()).collect(),
+            None => Vec::new(),
+        };
+        Self { smc, fans, fan_names, has_power, has_cpu_power, core_keys }
     }
 }
 
 impl Provider for SmcProvider {
     fn update(&mut self, out: &mut Vec<Hardware>) {
         let Some(smc) = self.smc.as_ref() else { return };
+        // Same id as the CPU of the sysinfo provider, so these merge into it.
+        let mut cpu = Hardware::new("cpu", "", HardwareKind::Cpu);
         if self.has_cpu_power {
             if let Some(w) = watts(smc.read_f64("PCPC")) {
-                // Same id as the CPU of the sysinfo provider, so this merges into it.
-                let mut cpu = Hardware::new("cpu", "", HardwareKind::Cpu);
                 cpu.add(SensorKind::Power, "package", "Package", Unit::Watt, Some(w));
-                out.push(cpu);
             }
+        }
+        if !self.core_keys.is_empty() {
+            let temps: Vec<Option<f64>> = self.core_keys.iter().map(|k| celsius(smc.read_f64(k))).collect();
+            let max = temps.iter().flatten().copied().fold(None, |m: Option<f64>, t| Some(m.map_or(t, |m| m.max(t))));
+            let s = cpu.add(SensorKind::Temperature, "smc_cores", "Cores (Max)", Unit::Celsius, max);
+            for (i, t) in temps.into_iter().enumerate() {
+                s.child(&format!("core{}", i), format!("Core #{}", i + 1), t);
+            }
+        }
+        if !cpu.groups.is_empty() {
+            out.push(cpu);
         }
         if self.fans == 0 && !self.has_power {
             return;
@@ -202,8 +235,16 @@ impl Provider for SmcProvider {
         let mut hw = Hardware::new("mainboard", super::board_name(), HardwareKind::Mainboard);
         for i in 0..self.fans {
             let v = smc.read_f64(&format!("F{}Ac", i)).filter(|v| (0.0..20_000.0).contains(v));
-            let name = if self.fans == 1 { "Fan".to_string() } else { format!("Fan #{}", i + 1) };
-            hw.add(SensorKind::Fan, &format!("fan{}", i), name, Unit::Rpm, Some(v.unwrap_or(0.0)));
+            let name = match self.fan_names.get(i).cloned().flatten() {
+                Some(n) => n,
+                None if self.fans == 1 => "Fan".to_string(),
+                None => format!("Fan #{}", i + 1),
+            };
+            hw.add(SensorKind::Fan, &format!("fan{}", i), name.clone(), Unit::Rpm, Some(v.unwrap_or(0.0)));
+            // How fast it runs against its maximum (`F<n>Mx`).
+            if let (Some(rpm), Some(max)) = (v, smc.read_f64(&format!("F{}Mx", i)).filter(|m| *m > 0.0 && *m < 20_000.0)) {
+                hw.add(SensorKind::Level, &format!("fan{}_level", i), name, Unit::Percent, Some((rpm / max * 100.0).clamp(0.0, 100.0)));
+            }
         }
         if self.has_power {
             if let Some(w) = watts(smc.read_f64("PSTR")) {
@@ -228,5 +269,16 @@ mod tests {
         assert_eq!(super::decode(super::fourcc("sp78"), &[0x58, 0x00]), Some(88.0));
         assert_eq!(super::decode(super::fourcc("sp96"), &[0x0C, 0x9A]), Some(50.40625));
         assert_eq!(super::decode(super::fourcc("sp78"), &[0xFF, 0x00]), Some(-1.0));
+    }
+
+    #[test]
+    fn fan_names_come_from_their_id_key() {
+        // F0ID and F1ID read on a MacBookPro11,3.
+        let left = [0x00, 0x00, 0x0c, 0x00, b'L', b'e', b'f', b't', b' ', b's', b'i', b'd', b'e', b' ', b' ', 0x00];
+        let right = [0x00, 0x00, 0x0e, 0x00, b'R', b'i', b'g', b'h', b't', b' ', b's', b'i', b'd', b'e', b' ', 0x00];
+        assert_eq!(super::fan_name(&left).as_deref(), Some("Left side"));
+        assert_eq!(super::fan_name(&right).as_deref(), Some("Right side"));
+        assert_eq!(super::fan_name(&[0, 0, 0, 0, b' ', b' ']), None);
+        assert_eq!(super::fan_name(&[0, 0]), None);
     }
 }
