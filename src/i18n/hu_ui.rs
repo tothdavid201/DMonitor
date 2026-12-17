@@ -319,6 +319,7 @@ pub const PAIRS: &[(&str, &str)] = &[
     ("Click again to reset everything", "Kattints újra a teljes visszaállításhoz"),
     ("Logging could not start: {}", "A naplózás nem indult el: {}"),
     ("A template with this name already exists", "Már van ilyen nevű sablon"),
+    ("Columns", "Oszlopok"),
     ("Show the computer name", "Gépnév megjelenítése"),
     ("In the header, on snapshots and in copied text. Off by default: a computer's name often includes its owner's name, and snapshots are made to be shared.", "A fejlécben, a képeken és a másolt szövegben. Alapból kikapcsolva: a gép neve gyakran a tulajdonos nevét is tartalmazza, a képeket pedig megosztásra készítjük."),
     ("Click for the graph", "Kattints a grafikonért"),

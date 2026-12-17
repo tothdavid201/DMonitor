@@ -1233,9 +1233,9 @@ impl DMonitorApp {
                     self.cfg.always_on_top = !on_top;
                     self.mark_dirty();
                 }
-                ui.menu_button(RichText::new(ph::TABLE).size(17.0), |ui| self.columns_menu(ui))
-                    .response
-                    .on_hover_text(t("Columns: order, width and visibility"));
+                let cols = ui.menu_button(RichText::new(ph::TABLE).size(17.0), |ui| self.columns_menu(ui)).response;
+                cols.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, t("Columns")));
+                cols.on_hover_text(t("Columns: order, width and visibility"));
                 if icon_button(ui, ph::ARROW_COUNTER_CLOCKWISE, t("Reset Min / Max / Avg  (Ctrl+R)"), false).clicked() {
                     self.monitor.send(Command::ResetStats);
                     self.toast(t("Min / Max / Avg reset"), None, false);

@@ -245,7 +245,8 @@ fn main() -> eframe::Result {
         let (w, h) = v.split_once('x')?;
         Some((w.trim().parse::<f32>().ok()?, h.trim().parse::<f32>().ok()?))
     }) {
-        viewport = viewport.with_inner_size([w, h]).with_active(false);
+        // Off-screen as well: it never shows up on the desktop (captures still work).
+        viewport = viewport.with_inner_size([w, h]).with_active(false).with_position([-12000.0, 100.0]);
     }
     let options = eframe::NativeOptions { viewport, ..Default::default() };
     let _instance = instance; // held until the window closes

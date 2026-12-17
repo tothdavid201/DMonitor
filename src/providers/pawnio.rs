@@ -19,17 +19,24 @@ type FnLoad = unsafe extern "system" fn(HANDLE, *const u8, usize) -> i32;
 type FnExecute = unsafe extern "system" fn(HANDLE, *const u8, *const u64, usize, *mut u64, usize, *mut usize) -> i32;
 type FnClose = unsafe extern "system" fn(HANDLE) -> i32;
 
-static STATUS: Mutex<String> = Mutex::new(String::new());
+/// The English text (the translation key) and its one value, if any.
+static STATUS: Mutex<(&str, Option<String>)> = Mutex::new(("", None));
 static MSR_ACTIVE: AtomicBool = AtomicBool::new(false);
 
-/// Human-readable state of the PawnIO integration (shown in Settings).
+/// Human-readable state of the PawnIO integration (shown in Settings), in the language picked
+/// now: it is set once at start, and the language can change later.
 pub fn status() -> String {
-    STATUS.lock().map(|s| s.clone()).unwrap_or_default()
+    let (key, arg) = STATUS.lock().map(|s| s.clone()).unwrap_or(("", None));
+    match arg {
+        Some(a) => crate::i18n::subst(crate::i18n::t(key), &[&a]),
+        None => crate::i18n::t(key).to_string(),
+    }
 }
 
-pub fn set_status(s: impl Into<String>) {
+/// `key` is the fixed English text with `{}` where `arg` goes.
+pub fn set_status(key: &'static str, arg: Option<String>) {
     if let Ok(mut g) = STATUS.lock() {
-        *g = s.into();
+        *g = (key, arg);
     }
 }
 

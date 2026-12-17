@@ -109,7 +109,9 @@ impl DMonitorApp {
         let b = egui::Button::new(RichText::new(ph::HEARTBEAT).size(17.0).color(color))
             .min_size(vec2(32.0, 30.0))
             .fill(if self.crash_open { ACCENT.linear_multiply(0.15) } else { ui.visuals().widgets.inactive.weak_bg_fill });
-        let r = ui.add(b).on_hover_text(tip);
+        let r = ui.add(b);
+        r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, t("Crash Watch")));
+        let r = r.on_hover_text(tip);
         if unseen > 0 {
             let c = pos2(r.rect.right() - 5.0, r.rect.top() + 5.0);
             ui.painter().circle_filled(c, 7.5, HOT);

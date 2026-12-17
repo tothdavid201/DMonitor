@@ -237,7 +237,8 @@ impl CrashWatch {
     fn set_status(&self, armed: bool, s: &'static str) {
         let mut g = self.shared.lock().unwrap();
         g.armed = armed;
-        g.status = crate::i18n::t(s).to_string();
+        // The English key: `status_text` translates it into the language picked at the time.
+        g.status = s.to_string();
     }
 
     fn publish(&self, inc: &Incident) {

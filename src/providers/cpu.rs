@@ -126,21 +126,21 @@ fn has_pl4_msr() -> bool {
 fn init_msr(cores: &[Core]) -> Option<MsrReader> {
     pawnio::set_msr_active(false);
     if !pawnio::is_intel_cpu() {
-        pawnio::set_status(crate::i18n::t("Per-core sensors via PawnIO are available for Intel CPUs"));
+        pawnio::set_status("Per-core sensors via PawnIO are available for Intel CPUs", None);
         return None;
     }
     if !pawnio::installed() {
-        pawnio::set_status(crate::i18n::t("PawnIO driver not installed: per-core CPU temperatures are unavailable"));
+        pawnio::set_status("PawnIO driver not installed: per-core CPU temperatures are unavailable", None);
         return None;
     }
     if !super::win::is_elevated() {
-        pawnio::set_status(crate::i18n::t("PawnIO is installed, but DMonitor is not running as administrator"));
+        pawnio::set_status("PawnIO is installed, but DMonitor is not running as administrator", None);
         return None;
     }
     let msr = match IntelMsr::open() {
         Ok(m) => m,
         Err(e) => {
-            pawnio::set_status(tr!("PawnIO error: {}", e));
+            pawnio::set_status("PawnIO error: {}", Some(e.to_string()));
             return None;
         }
     };
@@ -148,7 +148,7 @@ fn init_msr(cores: &[Core]) -> Option<MsrReader> {
     let (target, unit) = on_cpu(g, i, || (msr.read(MSR_IA32_TEMPERATURE_TARGET), msr.read(MSR_RAPL_POWER_UNIT)));
     let tjmax = target.map(|v| ((v >> 16) & 0xFF) as f64).filter(|t| *t >= 60.0 && *t <= 130.0).unwrap_or(100.0);
     let power_unit = unit.map(|v| 1.0 / (1u64 << (v & 0xF)) as f64).unwrap_or(0.125);
-    pawnio::set_status(tr!("Active: per-core temperatures, VID and power limits via PawnIO (TjMax {} °C)", format!("{:.0}", tjmax)));
+    pawnio::set_status("Active: per-core temperatures, VID and power limits via PawnIO (TjMax {} °C)", Some(format!("{:.0}", tjmax)));
     pawnio::set_msr_active(true);
     Some(MsrReader { msr, tjmax, power_unit })
 }
