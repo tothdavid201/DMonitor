@@ -93,6 +93,29 @@ fn add_temps(hw: &mut Hardware, key: &str, title: &str, list: &[(String, f64)]) 
     }
 }
 
+/// Memory in use as Activity Monitor counts it ("Memory Used"): app memory (anonymous pages
+/// that are not purgeable), wired memory and the compressor's pages, in bytes. sysinfo's
+/// "available" also counts the file cache and purgeable memory as free, so a busy Mac
+/// looked almost empty (a 16 GB MacBook Pro at 68 % in Activity Monitor showed 28 %).
+#[allow(deprecated)] // libc points to the mach2 crate for these; the calls are unchanged.
+fn used_bytes() -> Option<u64> {
+    let mut info: libc::vm_statistics64 = unsafe { std::mem::zeroed() };
+    let mut count = libc::HOST_VM_INFO64_COUNT;
+    let r = unsafe {
+        libc::host_statistics64(libc::mach_host_self(), libc::HOST_VM_INFO64, &mut info as *mut libc::vm_statistics64 as libc::host_info64_t, &mut count)
+    };
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if r != libc::KERN_SUCCESS || page <= 0 {
+        return None;
+    }
+    Some(used_pages(&info) * page as u64)
+}
+
+fn used_pages(v: &libc::vm_statistics64) -> u64 {
+    let app = u64::from(v.internal_page_count).saturating_sub(u64::from(v.purgeable_count));
+    app + u64::from(v.wire_count) + u64::from(v.compressor_page_count)
+}
+
 pub struct MacProvider {
     sys: Option<System>,
     disks: Option<Disks>,
@@ -175,8 +198,11 @@ impl Provider for MacProvider {
             const GB: f64 = 1024.0 * 1024.0 * 1024.0;
             let total = sys.total_memory() as f64 / GB;
             if total > 0.0 {
-                let avail = sys.available_memory() as f64 / GB;
-                let used = (total - avail).max(0.0);
+                let used = match used_bytes() {
+                    Some(b) => (b as f64 / GB).min(total),
+                    None => (total - sys.available_memory() as f64 / GB).max(0.0),
+                };
+                let avail = (total - used).max(0.0);
                 let mut hw = Hardware::new("memory", format!("System Memory ({:.0} GB)", total.round()), HardwareKind::Memory);
                 hw.add(SensorKind::Utilization, "load", "Physical Memory", Unit::Percent, Some(used / total * 100.0));
                 let swap_total = sys.total_swap() as f64 / GB;
@@ -296,6 +322,35 @@ impl Provider for MacProvider {
                 hw.add(SensorKind::Temperature, &key_of(label), label.clone(), Unit::Celsius, Some(*v));
             }
             out.push(hw);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn used_memory_counts_app_wired_and_compressed() {
+        // vm_stat on a 16 GB MacBookPro11,3: anonymous 1 997 562, purgeable 345 633,
+        // wired 952 792, occupied by compressor 243 162 pages of 4 KiB -> 10.86 GiB (68 %).
+        let mut v: libc::vm_statistics64 = unsafe { std::mem::zeroed() };
+        v.internal_page_count = 1_997_562;
+        v.purgeable_count = 345_633;
+        v.wire_count = 952_792;
+        v.compressor_page_count = 243_162;
+        assert_eq!(super::used_pages(&v), 2_847_883);
+        let gib = super::used_pages(&v) as f64 * 4096.0 / (1u64 << 30) as f64;
+        assert!((gib - 10.86).abs() < 0.01, "{gib}");
+    }
+
+    #[test]
+    fn the_live_figure_is_within_the_machine() {
+        let used = super::used_bytes().expect("host_statistics64");
+        let total = sysinfo::System::new().ok().map(|mut s| {
+            s.refresh_memory();
+            s.total_memory()
+        });
+        if let Some(total) = total {
+            assert!(used > 0 && used <= total, "{used} of {total}");
         }
     }
 }
