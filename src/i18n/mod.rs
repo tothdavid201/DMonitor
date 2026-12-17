@@ -1,4 +1,5 @@
-//! UI language: English by default, Hungarian on request (Settings → Language).
+//! UI language: the system's at the first start (Hungarian or English), then the one picked in
+//! Settings → Language.
 //!
 //! * `t("Settings")` translates a fixed English text (the English text is the key).
 //! * `td(&name)` does the same for text that is not a literal (unknown text comes back unchanged).
@@ -32,6 +33,39 @@ impl Lang {
             Lang::En => "English",
             Lang::Hu => "Magyar",
         }
+    }
+}
+
+impl Lang {
+    /// The language a locale tag names ("hu", "hu-HU", "hu_HU.UTF-8"): Hungarian for `hu`,
+    /// English for anything else.
+    pub fn from_tag(tag: &str) -> Lang {
+        let primary = tag.trim().trim_matches('"').split(['-', '_', '.', '@']).next().unwrap_or("");
+        if primary.eq_ignore_ascii_case("hu") { Lang::Hu } else { Lang::En }
+    }
+}
+
+/// The language the system's user interface is in: the default at the first start, before
+/// the user picks one in Settings → Language.
+pub fn system_language() -> Lang {
+    #[cfg(windows)]
+    {
+        // LANGID: the primary language is the low 10 bits; LANG_HUNGARIAN is 0x0E.
+        let id = unsafe { windows::Win32::Globalization::GetUserDefaultUILanguage() };
+        if id & 0x3ff == 0x0e { Lang::Hu } else { Lang::En }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // The first of the user's preferred languages (System Settings → General → Language).
+        let out = std::process::Command::new("/usr/bin/defaults").args(["read", "-g", "AppleLanguages"]).output();
+        let text = out.map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
+        let first = text.split(|c: char| c == '(' || c == ',' || c == ')' || c.is_whitespace()).find(|s| !s.trim_matches('"').is_empty());
+        first.map(Lang::from_tag).unwrap_or_default()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let var = ["LC_ALL", "LC_MESSAGES", "LANG"].iter().find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty()));
+        var.map(|v| Lang::from_tag(&v)).unwrap_or_default()
     }
 }
 
@@ -104,6 +138,13 @@ macro_rules! tr {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn locale_tags_name_the_language() {
+        for (tag, lang) in [("hu", Lang::Hu), ("hu-HU", Lang::Hu), ("hu_HU.UTF-8", Lang::Hu), ("\"hu-HU\"", Lang::Hu), ("HU", Lang::Hu), ("en-US", Lang::En), ("de_DE", Lang::En), ("", Lang::En), ("hun", Lang::En)] {
+            assert_eq!(Lang::from_tag(tag), lang, "{tag:?}");
+        }
+    }
 
     fn placeholders(s: &str) -> usize {
         let mut n = 0;

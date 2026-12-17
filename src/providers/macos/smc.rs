@@ -1,5 +1,6 @@
-//! Apple System Management Controller, read-only: fan speeds (`FNum`, `F<n>Ac`) and the
-//! total system power (`PSTR`). Works on Intel and Apple silicon Macs without root.
+//! Apple System Management Controller, read-only: fan speeds (`FNum`, `F<n>Ac`), the
+//! total system power (`PSTR`) and, on Intel Macs, the CPU package power (`PCPC`).
+//! Works on Intel and Apple silicon Macs without root.
 //! The key-data layout is the one IOKit's AppleSMC user client has used since 10.5.
 
 use super::Provider;
@@ -143,11 +144,17 @@ impl Drop for Smc {
 }
 
 /// SMC value types seen for fans and power: `flt ` (Apple silicon, little-endian f32),
-/// `fpe2` (Intel fans, unsigned 14.2 fixed point, big-endian) and plain integers.
+/// `fpe2` (Intel fans, unsigned 14.2 fixed point, big-endian), the signed fixed points Intel
+/// Macs use for power (`sp87`, `sp96`, `sp78`: sign + integer bits . fraction bits,
+/// big-endian; a MacBookPro11,3 reports `PSTR` and `PCPC` as `sp87`) and plain integers.
 fn decode(ty: u32, b: &[u8]) -> Option<f64> {
+    let signed = |bits: i32| i16::from_be_bytes([b[0], b[1]]) as f64 / f64::from(1 << bits);
     let v = match (&ty.to_be_bytes(), b.len()) {
         (b"flt ", 4) => f32::from_le_bytes(b.try_into().ok()?) as f64,
         (b"fpe2", 2) => u16::from_be_bytes([b[0], b[1]]) as f64 / 4.0,
+        (b"sp78", 2) => signed(8),
+        (b"sp87", 2) => signed(7),
+        (b"sp96", 2) => signed(6),
         (b"ui8 ", 1) => b[0] as f64,
         (b"ui16", 2) => u16::from_be_bytes([b[0], b[1]]) as f64,
         (b"ui32", 4) => u32::from_be_bytes(b.try_into().ok()?) as f64,
@@ -160,20 +167,35 @@ pub struct SmcProvider {
     smc: Option<Smc>,
     fans: usize,
     has_power: bool,
+    has_cpu_power: bool,
+}
+
+/// A plausible power reading in watts.
+fn watts(v: Option<f64>) -> Option<f64> {
+    v.filter(|w| (0.0..2000.0).contains(w))
 }
 
 impl SmcProvider {
     pub fn new() -> Self {
         let smc = Smc::open();
         let fans = smc.as_ref().and_then(|s| s.read_f64("FNum")).map(|n| n as usize).unwrap_or(0).min(8);
-        let has_power = smc.as_ref().and_then(|s| s.read_f64("PSTR")).map(|w| w > 0.0 && w < 2000.0).unwrap_or(false);
-        Self { smc, fans, has_power }
+        let has_power = watts(smc.as_ref().and_then(|s| s.read_f64("PSTR"))).is_some_and(|w| w > 0.0);
+        let has_cpu_power = watts(smc.as_ref().and_then(|s| s.read_f64("PCPC"))).is_some_and(|w| w > 0.0);
+        Self { smc, fans, has_power, has_cpu_power }
     }
 }
 
 impl Provider for SmcProvider {
     fn update(&mut self, out: &mut Vec<Hardware>) {
         let Some(smc) = self.smc.as_ref() else { return };
+        if self.has_cpu_power {
+            if let Some(w) = watts(smc.read_f64("PCPC")) {
+                // Same id as the CPU of the sysinfo provider, so this merges into it.
+                let mut cpu = Hardware::new("cpu", "", HardwareKind::Cpu);
+                cpu.add(SensorKind::Power, "package", "Package", Unit::Watt, Some(w));
+                out.push(cpu);
+            }
+        }
         if self.fans == 0 && !self.has_power {
             return;
         }
@@ -184,7 +206,7 @@ impl Provider for SmcProvider {
             hw.add(SensorKind::Fan, &format!("fan{}", i), name, Unit::Rpm, Some(v.unwrap_or(0.0)));
         }
         if self.has_power {
-            if let Some(w) = smc.read_f64("PSTR").filter(|w| (0.0..2000.0).contains(w)) {
+            if let Some(w) = watts(smc.read_f64("PSTR")) {
                 hw.add(SensorKind::Power, "system", "System Total", Unit::Watt, Some(w));
             }
         }
@@ -200,5 +222,11 @@ mod tests {
         assert_eq!(super::decode(super::fourcc("fpe2"), &[0x1F, 0x40]), Some(2000.0));
         assert_eq!(super::decode(super::fourcc("flt "), &1234.5f32.to_le_bytes()), Some(1234.5));
         assert_eq!(super::decode(super::fourcc("ui8 "), &[2]), Some(2.0));
+        // Read on a MacBookPro11,3: PSTR 62.24 W, PCPC 29.34 W (sp87), TC1C 88 °C (sp78).
+        assert_eq!(super::decode(super::fourcc("sp87"), &[0x1F, 0x1F]), Some(62.2421875));
+        assert_eq!(super::decode(super::fourcc("sp87"), &[0x0E, 0xAC]), Some(29.34375));
+        assert_eq!(super::decode(super::fourcc("sp78"), &[0x58, 0x00]), Some(88.0));
+        assert_eq!(super::decode(super::fourcc("sp96"), &[0x0C, 0x9A]), Some(50.40625));
+        assert_eq!(super::decode(super::fourcc("sp78"), &[0xFF, 0x00]), Some(-1.0));
     }
 }

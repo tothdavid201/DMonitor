@@ -307,7 +307,7 @@ pub struct Config {
     pub check_updates: bool,
     /// A release the user chose to skip ("Skip this version").
     pub skip_version: Option<String>,
-    /// UI language (English by default).
+    /// UI language (the system's at the first start, see `Config::load`).
     pub language: crate::i18n::Lang,
     /// Sensor ids shown in the tray (Windows, Linux) or the menu bar (macOS), in order.
     pub tray: Vec<String>,
@@ -440,10 +440,13 @@ impl Config {
     }
 
     pub fn load() -> Self {
-        let mut cfg: Config = std::fs::read_to_string(Self::path())
-            .ok()
-            .and_then(|s| serde_json::from_str(&migrate_gpu_ids(&s)).ok())
-            .unwrap_or_default();
+        let text = std::fs::read_to_string(Self::path()).ok().map(|s| migrate_gpu_ids(&s).into_owned());
+        // A language the user picked is kept; without one (the first start) follow the system.
+        let picked = text.as_deref().and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok()).is_some_and(|v| v.get("language").is_some());
+        let mut cfg: Config = text.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        if !picked {
+            cfg.language = crate::i18n::system_language();
+        }
         if cfg.templates.is_empty() {
             cfg.templates = default_templates();
         }

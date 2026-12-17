@@ -1,12 +1,12 @@
 //! macOS providers, all without a driver or administrator rights:
 //! * sysinfo: CPU load and clocks, memory, volumes (space, read/write rates), network,
 //!   GPU load / memory, and temperatures (SMC keys on Intel, IOHID sensors on Apple silicon);
-//! * the SMC directly for fan speeds and total system power;
+//! * the SMC directly for fan speeds, total system power and (Intel) CPU package power;
 //! * the battery provider shared with the other platforms.
 //!
-//! Not available on macOS: CPU package power and per-core voltages (Apple exposes them only
-//! to `powermetrics`, which needs root), drive health (SMART) and per-core temperatures on
-//! Intel Macs.
+//! Not available on macOS: CPU package power on Apple silicon and per-core voltages (Apple
+//! exposes them only to `powermetrics`, which needs root), drive health (SMART) and per-core
+//! temperatures on Intel Macs.
 
 mod smc;
 
@@ -21,7 +21,7 @@ pub fn create_all() -> Vec<Box<dyn Provider>> {
 }
 
 pub fn access_status() -> String {
-    crate::i18n::t("No driver or administrator rights needed. CPU power and drive health are not available on macOS.").to_string()
+    crate::i18n::t("No driver or administrator rights needed. Drive health is not available on macOS, CPU power only on Intel Macs.").to_string()
 }
 
 /// `hw.model`, e.g. "Mac14,2" or "MacBookPro16,1".

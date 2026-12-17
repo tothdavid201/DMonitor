@@ -264,7 +264,7 @@ pub const PAIRS: &[(&str, &str)] = &[
     ("NVMe health (SMART log): available", "NVMe-állapot (SMART-napló): elérhető"),
     ("NVMe health (SMART log): needs root; drive temperatures work without it", "NVMe-állapot (SMART-napló): root kell hozzá; a meghajtók hőmérséklete nélküle is látszik"),
     ("All sensors this computer exposes are readable without root", "A gép minden elérhető szenzora root nélkül is olvasható"),
-    ("No driver or administrator rights needed. CPU power and drive health are not available on macOS.", "Nem kell hozzá driver és rendszergazdai jog. A CPU fogyasztása és a meghajtók állapota macOS-en nem érhető el."),
+    ("No driver or administrator rights needed. Drive health is not available on macOS, CPU power only on Intel Macs.", "Nem kell hozzá driver és rendszergazdai jog. A meghajtók állapota macOS-en nem érhető el, a CPU fogyasztása csak Intel Macen."),
     ("Running as root", "Rootként fut"),
     ("Running as a normal user (recommended)", "Normál felhasználóként fut (ajánlott)"),
     ("Sensors come from the SMC and IOKit; nothing needs to be installed.", "A szenzoradatok az SMC-ből és az IOKitből jönnek; semmit nem kell telepíteni."),

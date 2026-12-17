@@ -5,8 +5,13 @@ next release will contain.
 
 ## Unreleased
 
+**New**
+- **The first start follows the system language:** Hungarian on a Hungarian Windows, macOS or Linux, English otherwise. A language picked in Settings → Language stays as it is.
+- **CPU package power on Intel Macs** (SMC `PCPC`), under the CPU.
+
 **Fixed**
 - **Updating no longer gets stuck at "Restarting".** With *Keep running in the tray* on, the old version hid itself in the tray instead of quitting, so the new one could not take over until you quit DMonitor by hand. The old version now quits; and if an older one (0.1.8 or earlier) still hides, the new version closes it after 15 seconds and starts. The same fix applies to *Restart as administrator*, where the new copy now also waits for the old one to close.
+- **Total system power was missing on Intel Macs:** their SMC reports `PSTR` as a signed fixed-point value (`sp87`), which was not decoded.
 
 ## 0.1.8
 

@@ -41,7 +41,7 @@
 | **Detail graph** | Click a sensor for a large graph of the last 15 minutes, with hover values and Now / Min / Max / Avg. |
 | **Search** | `Ctrl+F`: filter by device, type or sensor name. |
 | **CSV logging** | `F5`: every sensor to CSV (`Documents/DMonitor/Logs`), Excel friendly. |
-| **Language** | English by default; switch to Hungarian in Settings → *Language* (instantly, no restart). Sensor names stay in English. |
+| **Language** | The first start follows the system language (Hungarian on a Hungarian system, English otherwise); switch in Settings → *Language* (instantly, no restart). Sensor names stay in English. |
 | **More** | Device summary in the device row (e.g. `70°C · 12% · 4.55 GHz · 16.6 W`), colored values with adjustable temperature thresholds, °C/°F, always on top, compact rows, copy as text (`Ctrl+Shift+C`), reset Min/Max (`Ctrl+R`), expand / collapse all (`Ctrl+E` / `Ctrl+Shift+E`), hidden devices / sensors. |
 
 ![Snapshot](docs/snapshot-temperatures.png)
@@ -53,7 +53,7 @@
 | **Download** | [`DMonitor.exe`](https://github.com/tothdavid201/DMonitor/releases/latest/download/DMonitor.exe), a single portable exe | [`DMonitor-linux-x86_64.tar.gz`](https://github.com/tothdavid201/DMonitor/releases/latest/download/DMonitor-linux-x86_64.tar.gz): binary, icon, `.desktop` file | [`DMonitor-macos.zip`](https://github.com/tothdavid201/DMonitor/releases/latest/download/DMonitor-macos.zip): `DMonitor.app`, universal |
 | **Temperatures** | CPU per core (PawnIO), package, ACPI / ASUS EC, GPU, NVMe, battery | Every hwmon chip: CPU per core (coretemp / k10temp), GPU (amdgpu / NVML / nouveau), NVMe / SATA (drivetemp), Wi-Fi, ACPI, super-I/O, laptop EC | SMC (Intel) or IOHID sensors (Apple silicon): CPU / SoC dies, GPU, SSD, battery |
 | **Fans, voltages** | ASUS EC fans, NVIDIA GPU voltage | Every hwmon fan / voltage / current the kernel exposes | Fans (SMC) |
-| **Power** | CPU package / cores / GT / DRAM (RAPL), NVIDIA GPU | CPU package / cores / DRAM (RAPL, **root**), PL1 / PL2, AMD and NVIDIA GPU | Total system power (SMC, where the Mac reports it) |
+| **Power** | CPU package / cores / GT / DRAM (RAPL), NVIDIA GPU | CPU package / cores / DRAM (RAPL, **root**), PL1 / PL2, AMD and NVIDIA GPU | Total system power (SMC, where the Mac reports it), CPU package power (SMC, Intel Macs) |
 | **Clocks, loads** | Per core and per thread, GPU engines and **GPU Total** (the busiest engine, as in Task Manager) | Per core and per thread, AMD / Intel / NVIDIA GPU | Per thread load, GPU load (the CPU's rated clock is in its tooltip) |
 | **Storage** | NVMe health (SMART), activity, rates, IOPS, latency, space | Activity, rates, IOPS, latency, space per mount; NVMe health (**root**) | Space and read / write rates per volume |
 | **Crash Watch** | Event Log: blue screens, shutdowns, app crashes, GPU resets, WHEA | systemd journal: kernel panics (pstore), unexpected shutdowns, core dumps, GPU hangs / Xid, MCE, OOM killer, I/O errors | Panic and crash reports, the kernel's "previous shutdown cause" |
@@ -64,7 +64,7 @@
 
 **Linux:** unpack and run `./dmonitor` (X11 or Wayland, OpenGL). No driver and no root needed; root only adds CPU package power (the RAPL energy counters are root-only since Linux 5.10) and NVMe health: `sudo ./dmonitor --dump` shows them once. Crash Watch reads the system journal: on most distributions your user can (groups `systemd-journal`, `adm` or `wheel`), and only a persistent journal shows how the previous boot ended. `README.txt` in the archive shows how to add DMonitor to the app menu.
 
-**macOS:** unzip and move `DMonitor.app` to Applications. The app is not notarized by Apple (it is ad-hoc signed), so the first start needs **right-click → Open** (or System Settings → Privacy & Security → *Open Anyway*). No driver and no admin rights are used. Not available on macOS: CPU package power and per-core voltages (Apple exposes them only to `powermetrics`, which needs root), drive health (SMART), per-core temperatures on Intel Macs and live CPU clocks (macOS reports only the rated maximum, which DMonitor shows in the CPU's tooltip). The system and data volumes of an APFS container (`/` and `/System/Volumes/Data`) share their space, so they show as one drive.
+**macOS:** unzip and move `DMonitor.app` to Applications. The app is not notarized by Apple (it is ad-hoc signed), so the first start needs **right-click → Open** (or System Settings → Privacy & Security → *Open Anyway*). No driver and no admin rights are used. Not available on macOS: CPU package power on Apple silicon and per-core voltages (Apple exposes them only to `powermetrics`, which needs root), drive health (SMART), per-core temperatures on Intel Macs and live CPU clocks (macOS reports only the rated maximum, which DMonitor shows in the CPU's tooltip). The system and data volumes of an APFS container (`/` and `/System/Volumes/Data`) share their space, so they show as one drive.
 
 ## Crash Watch ♥
 
