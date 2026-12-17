@@ -102,6 +102,7 @@ fn export_logo(dir: &std::path::Path) {
 
 fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().collect();
+    config::take_config_arg(&args); // before anything reads the settings
     i18n::set(config::Config::load().language);
     if args.iter().any(|a| a == "--dump" || a == "--dump-file") {
         let file = args.iter().position(|a| a == "--dump-file").and_then(|i| args.get(i + 1)).map(std::path::PathBuf::from);

@@ -373,7 +373,30 @@ impl Default for Config {
 /// Portable mode: a `dmonitor.json` next to the executable is used instead of the
 /// per-user folder (%APPDATA% on Windows, ~/.config on Linux, ~/Library/Application Support on macOS).
 pub fn portable_path() -> Option<PathBuf> {
+    if let Some(p) = CONFIG_FILE.get() {
+        return Some(p.clone());
+    }
     std::env::current_exe().ok()?.parent().map(|d| d.join("dmonitor.json"))
+}
+
+/// `--config <file>`: the portable settings file to use instead of the one next to the exe.
+/// The elevated sign-in task runs a protected copy in Program Files, which has to be told where
+/// the user's own dmonitor.json is.
+pub const CONFIG_ARG: &str = "--config";
+pub static CONFIG_FILE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Take `--config <file>` from the command line (an absolute path to a .json file only).
+pub fn take_config_arg(args: &[String]) {
+    if let Some(p) = args.iter().position(|a| a == CONFIG_ARG).and_then(|i| args.get(i + 1)).map(PathBuf::from) {
+        if p.is_absolute() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("json")) {
+            let _ = CONFIG_FILE.set(p);
+        }
+    }
+}
+
+/// The same `--config` for a copy this one starts (a restart after an update, or as administrator).
+pub fn config_args() -> Vec<String> {
+    CONFIG_FILE.get().map(|p| vec![CONFIG_ARG.to_string(), p.display().to_string()]).unwrap_or_default()
 }
 
 pub fn is_portable() -> bool {

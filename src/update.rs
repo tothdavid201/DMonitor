@@ -342,6 +342,7 @@ pub fn restart_into_new() -> bool {
     if crate::platform::is_elevated() {
         args.push("--no-elevate".into()); // an elevated parent already gives an elevated child
     }
+    args.extend(crate::config::config_args());
     std::process::Command::new(exe).args(args).spawn().is_ok()
 }
 

@@ -96,7 +96,9 @@ pub fn pcwstr(h: &HSTRING) -> PCWSTR {
 /// Relaunch the current executable elevated (UAC prompt), from the running app. Returns true
 /// if launched. The new copy waits for this one to exit before it takes over.
 pub fn restart_elevated() -> bool {
-    restart_elevated_with(&["--wait-pid".into(), std::process::id().to_string(), "--no-elevate".into()])
+    let mut args = vec!["--wait-pid".into(), std::process::id().to_string(), "--no-elevate".into()];
+    args.extend(crate::config::config_args());
+    restart_elevated_with(&args)
 }
 
 /// Relaunch elevated with the given arguments. False if the UAC prompt was declined.

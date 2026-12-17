@@ -21,6 +21,7 @@ DMonitor 2.0: every part of the app was checked line by line (code, security and
 - **Two "Battery" temperatures on Macs:** the SMC's is now *Battery (SMC)*, and sensors that share a label get a number.
 - **Settings are never lost to one bad value.** If the settings file cannot be read as a whole (a hand edit, a crash while saving), every setting that still reads is kept, the old file is saved next to it, and DMonitor says so. Settings are written to disk before they replace the old file, and the last good copy is kept as a fallback.
 - **"Reset all settings" asks for a second click** and keeps the language and the administrator choice.
+- **Windows, portable mode:** starting at sign-in as administrator now uses your `dmonitor.json` (the protected copy it runs started with the settings in your user folder instead).
 - **Windows: USB drives can be safely removed while DMonitor runs.** Drives are no longer kept open between readings, and drives connected later appear within 30 seconds.
 - **Tray tiles:** a full battery is green (it was red, like a full load); only loads take the load colors.
 - **Logging that cannot start** (the folder is missing or read-only) now says so instead of failing silently.

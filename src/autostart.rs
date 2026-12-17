@@ -192,7 +192,10 @@ mod imp {
             (_, Ok(u)) => u,
             _ => return Err("unknown user".into()),
         };
-        let xml = super::task_xml(&exe.display().to_string(), &dir, &user);
+        // In portable mode the protected copy must use the dmonitor.json the user keeps next to
+        // their own copy, or it would start with other settings.
+        let config = crate::config::portable_path().filter(|p| p.exists()).map(|p| p.display().to_string());
+        let xml = super::task_xml(&exe.display().to_string(), &dir, &user, config.as_deref());
         // The definition goes next to the protected exe: a folder only administrators can change.
         let folder = exe.parent().ok_or("no folder for the task definition")?;
         register(TASK, &xml, folder).map_err(|_| crate::i18n::t("Creating the startup task needs administrator rights: start DMonitor as administrator, or turn off “Always start as administrator”.").into())
@@ -324,8 +327,14 @@ mod imp {
 
 /// Task Scheduler definition: at this user's sign-in, run DMonitor with the highest rights the
 /// user has (administrator, no UAC prompt), on battery too, with no time limit, at normal priority.
+/// `config`: the portable settings file, when the task runs the protected copy, which does not
+/// sit next to that file.
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
-fn task_xml(exe: &str, dir: &str, user: &str) -> String {
+fn task_xml(exe: &str, dir: &str, user: &str, config: Option<&str>) -> String {
+    let arg = match config {
+        Some(c) => format!("{} {} \"{}\"", ARG, crate::config::CONFIG_ARG, c),
+        None => ARG.to_string(),
+    };
     format!(
         r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
@@ -377,7 +386,7 @@ fn task_xml(exe: &str, dir: &str, user: &str) -> String {
         user = xml(user),
         exe = xml(exe),
         dir = xml(dir),
-        arg = ARG
+        arg = xml(&arg)
     )
 }
 
@@ -422,9 +431,11 @@ mod tests {
 
     #[test]
     fn task_definition_is_escaped_and_complete() {
-        let x = task_xml(r"C:\Apps & Tools\DMonitor.exe", r"C:\Apps & Tools", r"PC\user");
+        let x = task_xml(r"C:\Apps & Tools\DMonitor.exe", r"C:\Apps & Tools", r"PC\user", None);
         assert!(x.contains(r"<Command>C:\Apps &amp; Tools\DMonitor.exe</Command>"));
         assert!(x.contains("<Arguments>--autostart</Arguments>"));
+        let p = task_xml(r"C:\Program Files\DMonitor\DMonitor.exe", r"C:\Program Files\DMonitor", r"PC\user", Some(r"D:\Tools & Co\dmonitor.json"));
+        assert!(p.contains(r#"<Arguments>--autostart --config &quot;D:\Tools &amp; Co\dmonitor.json&quot;</Arguments>"#), "{p}");
         assert!(x.contains("<RunLevel>HighestAvailable</RunLevel>"));
         assert!(x.contains("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>"));
         assert!(x.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
