@@ -5,6 +5,8 @@ next release will contain.
 
 ## Unreleased
 
+## 2.0.0
+
 DMonitor 2.0: every part of the app was checked line by line (code, security and every screen in English and Hungarian), and everything found is fixed below. The language and macOS items were contributed by PowerGame2002.
 
 **New**

@@ -1,6 +1,6 @@
 [package]
 name = "dmonitor"
-version = "0.1.8"
+version = "2.0.0"
 edition = "2021"
 description = "DMonitor - modern hardware sensor monitor for Windows, Linux and macOS"
 authors = ["DMonitor contributors"]
